@@ -12,6 +12,10 @@
 
 **only share with people you trust.** your guest can't get a Google token or see the runtimes you started yourself. they can still spend your compute units and reach services on your network. read [how access works](docs/architecture.md) and [Colab's usage rules](https://research.google.com/colaboratory/faq.html) before sharing.
 
+<p align="center">
+  <img src=".github/assets/how-it-works.png" alt="The guest connects over SSH to a sandbox on your machine, which has no Google token. A separate broker keeps your login and starts or stops the guest's Colab runtimes. The guest's code goes straight from the sandbox to the runtime.">
+</p>
+
 ## install
 
 the host needs Docker with BuildKit or Podman. to build the CLI, use Go 1.27.2 or newer.
