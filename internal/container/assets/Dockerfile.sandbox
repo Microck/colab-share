@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+FROM docker.io/library/python:3.12-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHON_KEYRING_BACKEND=colab_share_keyring.BrokerKeyring
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        openssh-client \
+        openssh-server \
+        rsync \
+        tmux \
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/ssh/ssh_host_* \
+    && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+
+RUN groupadd -g 1000 colab \
+    && useradd -m -u 1000 -g 1000 -s /bin/bash colab \
+    && usermod -p "*" colab
+
+RUN pip install --no-cache-dir google-colab-cli==0.8.1
+
+COPY colab_share_keyring /opt/colab-share/keyring
+RUN pip install --no-cache-dir --no-deps /opt/colab-share/keyring \
+    && rm -rf /opt/colab-share/keyring
+
+COPY sshd_config /etc/colab-share/sshd_config
+COPY motd.sh /etc/profile.d/colab-share-motd.sh
+COPY entrypoint-sandbox.sh /usr/local/bin/colab-share-entrypoint.sh
+RUN chmod 0644 /etc/colab-share/sshd_config /etc/profile.d/colab-share-motd.sh \
+    && chmod 0755 /usr/local/bin/colab-share-entrypoint.sh \
+    && mkdir -p /etc/colab-share/auth /etc/colab-share/private/hostkey && chmod 0700 /etc/colab-share/private
+
+EXPOSE 2222
+ENTRYPOINT ["/usr/local/bin/colab-share-entrypoint.sh"]

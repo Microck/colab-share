@@ -1,0 +1,8 @@
+bin/
+dist/
+*.pem
+.DS_Store
+auth.json
+oauth_config.json
+application_default_credentials.json
+__pycache__/
