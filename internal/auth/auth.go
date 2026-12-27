@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -115,7 +116,10 @@ func StartRemoteFlow(allowDrive bool, ep Endpoints) (*FlowSession, error) {
 	// The copy-paste redirect belongs to the installed Colab CLI client.
 	path := os.Getenv("COLAB_SHARE_OAUTH_CONFIG")
 	if path == "" {
-		return nil, errors.New("set COLAB_SHARE_OAUTH_CONFIG to the Colab CLI oauth_config.json file or run 'colab-share auth --import-adc'")
+		path = installedClientConfig()
+	}
+	if path == "" {
+		return nil, errors.New("a new login needs Google's Colab CLI; install it with 'pip install google-colab-cli' and try again, or set COLAB_SHARE_OAUTH_CONFIG to its oauth_config.json")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -160,6 +164,26 @@ func StartRemoteFlow(allowDrive bool, ep Endpoints) (*FlowSession, error) {
 		ClientSecret: config.Installed.ClientSecret,
 		Endpoints:    ep,
 	}, nil
+}
+
+// installedClientConfig finds the client config inside the installed Colab CLI.
+// pip, pipx and uv all put the command next to the packages it uses.
+func installedClientConfig() string {
+	command, err := exec.LookPath("colab")
+	if err != nil {
+		return ""
+	}
+	if command, err = filepath.EvalSymlinks(command); err != nil {
+		return ""
+	}
+	root := filepath.Dir(filepath.Dir(command))
+	for _, packages := range []string{"lib/python*/site-packages", "lib/python*/dist-packages", "Lib/site-packages"} {
+		found, _ := filepath.Glob(filepath.Join(root, filepath.FromSlash(packages), "colab_cli", "oauth_config.json"))
+		if len(found) > 0 {
+			return found[len(found)-1]
+		}
+	}
+	return ""
 }
 
 // ExchangeCode swaps a pasted Google authorization code for a HostAuth record

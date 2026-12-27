@@ -7,7 +7,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -130,7 +132,8 @@ FLAGS:
   --import-file <path>     Import an authorized_user JSON file
   --allow-drive            Permit Google Drive access for login or import
 
-For a new login set COLAB_SHARE_OAUTH_CONFIG to the Colab CLI oauth_config.json path.
+A new login uses the client config of the installed Colab CLI.
+Set COLAB_SHARE_OAUTH_CONFIG to use another one.
   --status                 Verify current host auth and show CCU balance
   --logout                 Remove stored host OAuth credentials
 `)
@@ -337,12 +340,14 @@ func (a *App) cmdUp(ctx context.Context, opts GlobalOptions, args []string) erro
   colab-share up [name] [flags]
 
 FLAGS:
+  --web                    Print a link that opens the sandbox in a browser, through a Cloudflare tunnel
+  --limit <units>          Compute units this share may spend (default: no limit)
   --transport <mode>       auto | ssh | tailscale | both | tailscale-node (default: auto)
   --port <port>            Host SSH port for ssh/tailscale/both (default: auto from 2222)
   --bind <ip>              Override host bind address
   --pubkey <key-or-path>   Authorize guest SSH public key or file (repeatable)
   --github <username>      Fetch and authorize SSH public keys from GitHub (repeatable)
-  --ttl <duration>         Block Colab calls after this long (e.g. 4h, 30m; 0 = unlimited)
+  --ttl <duration>         Stop the share's runtimes and block Colab after this long (e.g. 4h, 30m; 0 = no timer)
   --memory <limit>         Sandbox memory limit (default: 512m)
   --cpus <limit>           Sandbox CPU limit (default: 1)
   --ts-authkey-file <path> Read Tailscale auth key for --transport tailscale-node from file
@@ -351,9 +356,12 @@ FLAGS:
 `)
 	var transportStr, bindIP, ttlStr, memory, cpus, tsAuthKeyFile, tsHostname string
 	var port int
-	var rebuild bool
+	var rebuild, web bool
+	var limitStr string
 	var pubkeys, githubUsers stringSliceFlag
 
+	fs.BoolVar(&web, "web", false, "Share through a browser link")
+	fs.StringVar(&limitStr, "limit", "0", "Compute-unit limit")
 	fs.StringVar(&transportStr, "transport", "auto", "Transport mode")
 	fs.IntVar(&port, "port", 0, "Host SSH port")
 	fs.StringVar(&bindIP, "bind", "", "Bind IP override")
@@ -367,6 +375,7 @@ FLAGS:
 	fs.BoolVar(&rebuild, "rebuild", false, "Force image rebuild")
 
 	flagArgs, posArgs := reorderFlags(args, map[string]bool{
+		"--limit":           true,
 		"--transport":       true,
 		"--port":            true,
 		"--bind":            true,
@@ -386,6 +395,13 @@ FLAGS:
 	}
 	if len(posArgs) > 1 {
 		return usageErr("expected at most one share name, got %v", posArgs)
+	}
+	if web && (transportStr != "auto" || bindIP != "" || port != 0) {
+		return usageErr("--web opens no SSH port, so it can't be used with --transport, --bind or --port")
+	}
+	unitLimit, err := parseUnits(limitStr)
+	if err != nil {
+		return err
 	}
 
 	store, err := a.openStore(opts)
@@ -459,13 +475,21 @@ FLAGS:
 		expiresAt = &t
 	}
 
-	netRep := netdetect.Probe(ctx, netdetect.Options{
-		SkipPublicIPProbe: a.SkipPublicIP,
-		PublicIPURLs:      a.PublicIPURLs,
-	})
-
 	transport := state.Transport(strings.ToLower(strings.TrimSpace(transportStr)))
+	var netRep netdetect.Report
+	if web {
+		transport = state.TransportWeb
+	} else {
+		netRep = netdetect.Probe(ctx, netdetect.Options{
+			SkipPublicIPProbe: a.SkipPublicIP,
+			PublicIPURLs:      a.PublicIPURLs,
+		})
+	}
 	switch transport {
+	case state.TransportWeb:
+		if !web {
+			return usageErr("use --web instead of --transport web")
+		}
 	case state.TransportAuto:
 		transport = netRep.RecommendedTransport
 		if bindIP == "" && transport != state.TransportTailscaleNode {
@@ -492,7 +516,7 @@ FLAGS:
 		}
 	}
 
-	if transport != state.TransportTailscaleNode {
+	if transport != state.TransportTailscaleNode && !web {
 		if port == 0 {
 			freePort, err := netdetect.PickFreePort(bindIP, 2222)
 			if err != nil {
@@ -546,7 +570,8 @@ FLAGS:
 	}
 
 	var ephemeralSeedHex, ephemeralFP string
-	if len(authorized) == 0 {
+	// The link carries its own key, because a browser can't use the guest's.
+	if len(authorized) == 0 || web {
 		ephemeralKP, err := sshkeys.GenerateEd25519("colab-share-ephemeral-" + shareName)
 		if err != nil {
 			return err
@@ -599,6 +624,7 @@ FLAGS:
 		BrokerSecret:            brokerSecret,
 		TTLSeconds:              ttlSeconds,
 		ExpiresAt:               expiresAt,
+		UnitLimit:               unitLimit,
 		Memory:                  memory,
 		CPUs:                    cpus,
 		HostPublicKey:           hostKP.PublicKey,
@@ -619,10 +645,18 @@ FLAGS:
 		sh.TSContainer = prefix + "-ts"
 		sh.TSVolume = prefix + "-ts"
 	}
+	if web {
+		sh.WebContainer = prefix + "-web"
+		sh.TunnelContainer = prefix + "-tunnel"
+	}
 
 	var buildStream io.Writer
 	if !opts.Quiet && !opts.JSON {
-		fmt.Fprintf(a.Stderr, "Preparing share %q (transport: %s, runtime: %s)...\n", sh.Name, sh.Transport, rt.Name)
+		if web {
+			fmt.Fprintf(a.Stderr, "Starting %q. The first run builds the images, which takes a few minutes.\n", sh.Name)
+		} else {
+			fmt.Fprintf(a.Stderr, "Preparing share %q (transport: %s, runtime: %s)...\n", sh.Name, sh.Transport, rt.Name)
+		}
 		if opts.Verbose {
 			buildStream = a.Stderr
 		}
@@ -645,13 +679,21 @@ FLAGS:
 			fmt.Fprintf(a.Stderr, "\nAuthorize isolated Tailscale node %q in your browser:\n  %s\n\nWaiting for Tailscale approval...\n", sh.TSHostname, authURL)
 		},
 	})
-	if err == nil && transport == state.TransportTailscaleNode {
+	if err == nil && (web || transport == state.TransportTailscaleNode) {
 		err = store.SaveShare(sh)
 	}
 	if err != nil {
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		return errors.Join(err, rt.StopShare(cleanup, sh, store, false))
+	}
+
+	var linkErr error
+	if web {
+		if !opts.Quiet && !opts.JSON {
+			fmt.Fprintln(a.Stderr, "Waiting for Cloudflare to publish the link. This can take a few seconds or several minutes...")
+		}
+		linkErr = container.WaitWebLink(ctx, sh, webLinkWait)
 	}
 
 	invPayload, err := invite.FromShare(sh, sh.EphemeralKeySeed != "")
@@ -664,7 +706,7 @@ FLAGS:
 	}
 
 	if opts.JSON {
-		return a.writeJSON(map[string]any{
+		result := map[string]any{
 			"share":            sh.Name,
 			"transport":        sh.Transport,
 			"endpoints":        sh.Endpoints,
@@ -672,13 +714,54 @@ FLAGS:
 			"authorized_keys":  len(authorized),
 			"ephemeral_key":    sh.EphemeralKeySeed != "",
 			"expires_at":       sh.ExpiresAt,
+			"unit_limit":       sh.UnitLimit,
 			"invite_token":     invToken,
 			"connect_command":  "colab-share connect " + invToken,
-		})
+		}
+		if web {
+			result["link"] = webLink(sh, invToken)
+			result["link_error"] = errString(linkErr)
+		}
+		return a.writeJSON(result)
+	}
+	if web {
+		a.printWebSummary(sh, invToken, linkErr)
+		return nil
 	}
 
 	a.printShareSummary(sh, invToken, len(authorized), netRep)
 	return nil
+}
+
+// Cloudflare has taken over 20 minutes to publish a link. After this wait, `up`
+// prints it anyway, and `status` tells the host when it works.
+const webLinkWait = 3 * time.Minute
+
+func webLink(sh *state.Share, token string) string {
+	return "https://" + sh.Endpoints[0].Host + "/#" + token
+}
+
+func (a *App) printWebSummary(sh *state.Share, token string, linkErr error) {
+	fmt.Fprintf(a.Stdout, "\nSend this to %s privately. Anyone with the full link can use the share.\n\n  %s\n\n", sh.Name, webLink(sh, token))
+	if linkErr != nil {
+		fmt.Fprintf(a.Stdout, "Cloudflare hasn't published the link yet. This can take 20 minutes or more.\nRun colab-share status %s to see when it works. Keep the share running until then.\n\n", sh.Name)
+	}
+	if sh.UnitLimit > 0 {
+		fmt.Fprintf(a.Stdout, "They can spend %g compute units.\n", sh.UnitLimit)
+	}
+	if sh.ExpiresAt != nil {
+		fmt.Fprintf(a.Stdout, "It closes at %s and stops their runtimes.\n", sh.ExpiresAt.Local().Format("15:04 on Mon 2 Jan"))
+	}
+	fmt.Fprintf(a.Stdout, "To close it now, run colab-share down %s\n", sh.Name)
+}
+
+// parseUnits reads a compute-unit limit. Zero means no limit.
+func parseUnits(text string) (float64, error) {
+	units, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || units < 0 || math.IsInf(units, 0) || math.IsNaN(units) {
+		return 0, usageErr("invalid compute-unit limit %q (examples: 20, 7.5, 0 for no limit)", text)
+	}
+	return units, nil
 }
 
 func (a *App) printShareSummary(sh *state.Share, invToken string, keyCount int, netRep netdetect.Report) {
@@ -691,7 +774,10 @@ func (a *App) printShareSummary(sh *state.Share, invToken string, keyCount int, 
 	}
 	fmt.Fprintln(a.Stdout, "")
 	if sh.ExpiresAt != nil {
-		fmt.Fprintf(a.Stdout, "  Auth TTL expires : %s\n", sh.ExpiresAt.Local().Format(time.RFC3339))
+		fmt.Fprintf(a.Stdout, "  Runtimes stop at : %s\n", sh.ExpiresAt.Local().Format(time.RFC3339))
+	}
+	if sh.UnitLimit > 0 {
+		fmt.Fprintf(a.Stdout, "  Compute units    : %g\n", sh.UnitLimit)
 	}
 
 	fmt.Fprintln(a.Stdout, "  Endpoints        :")
@@ -707,9 +793,9 @@ func (a *App) printShareSummary(sh *state.Share, invToken string, keyCount int, 
 		fmt.Fprintln(a.Stdout, "\nOr connect with plain ssh (zero install on friend's machine):")
 		if sh.EphemeralKeySeed != "" {
 			fmt.Fprintf(a.Stdout, "  1. Export key:  colab-share invite %s --format pem --out %s.pem\n", sh.Name, sh.Name)
-			fmt.Fprintf(a.Stdout, "  2. Friend runs: %s\n", invite.RenderSSHCommand(primary, "colab", sh.Name+".pem", ""))
+			fmt.Fprintf(a.Stdout, "  2. Friend runs: %s\n", invite.RenderSSHCommand(primary, "colab", sh.Name+".pem", "", ""))
 		} else {
-			fmt.Fprintf(a.Stdout, "  %s\n", invite.RenderSSHCommand(primary, "colab", "", ""))
+			fmt.Fprintf(a.Stdout, "  %s\n", invite.RenderSSHCommand(primary, "colab", "", "", ""))
 		}
 	}
 
@@ -829,7 +915,20 @@ func (a *App) cmdStatus(ctx context.Context, opts GlobalOptions, args []string) 
 		return failErr("%v", err)
 	}
 
+	if err := refreshWebLink(ctx, rt, store, sh); err != nil {
+		return err
+	}
 	live := rt.InspectShare(ctx, sh)
+	linkState := ""
+	if sh.WebContainer != "" {
+		linkState = "working"
+		if err := container.WaitWebLink(ctx, sh, 5*time.Second); err != nil {
+			linkState = "not reachable from the internet"
+		}
+		if live.Broker != nil && live.Broker.Expired {
+			linkState = "closed"
+		}
+	}
 	keys, _ := sshkeys.ReadAuthorizedKeysFile(store.ShareAuthorizedKeysPath(sh.Name))
 
 	if opts.JSON {
@@ -839,6 +938,7 @@ func (a *App) cmdStatus(ctx context.Context, opts GlobalOptions, args []string) 
 			"endpoints":        sh.Endpoints,
 			"host_fingerprint": sh.HostFingerprint,
 			"authorized_keys":  len(keys),
+			"link_state":       linkState,
 			"live":             live,
 		})
 	}
@@ -848,6 +948,9 @@ func (a *App) cmdStatus(ctx context.Context, opts GlobalOptions, args []string) 
 	fmt.Fprintf(a.Stdout, "  Broker          : %s\n", live.BrokerState)
 	if sh.TSContainer != "" {
 		fmt.Fprintf(a.Stdout, "  Tailscale node  : %s (%s)\n", live.TSState, nonEmpty(sh.TSNodeDNS, sh.TSHostname))
+	}
+	if sh.WebContainer != "" {
+		fmt.Fprintf(a.Stdout, "  Web link        : %s (page: %s, tunnel: %s)\n", linkState, live.WebState, live.TunnelState)
 	}
 	fmt.Fprintf(a.Stdout, "  Active SSH      : %d session(s)\n", live.ActiveSSHSess)
 	fmt.Fprintf(a.Stdout, "  Authorized keys : %d\n", len(keys))
@@ -866,6 +969,11 @@ func (a *App) cmdStatus(ctx context.Context, opts GlobalOptions, args []string) 
 			fmt.Fprintf(a.Stdout, "  TTL remaining   : %ds (expires %s)\n",
 				live.Broker.TTLRemainingSeconds, live.Broker.ExpiresAt.Local().Format(time.RFC3339))
 		}
+		units := fmt.Sprintf("%.2f used", live.Broker.UnitsUsed)
+		if live.Broker.UnitLimit > 0 {
+			units = fmt.Sprintf("%.2f of %g used", live.Broker.UnitsUsed, live.Broker.UnitLimit)
+		}
+		fmt.Fprintf(a.Stdout, "  Compute units   : %s (now %.2f/hr)\n", units, live.Broker.UnitsPerHour)
 	} else if live.BrokerError != "" {
 		fmt.Fprintf(a.Stdout, "  Auth broker     : unreachable (%s)\n", live.BrokerError)
 	}
@@ -873,6 +981,64 @@ func (a *App) cmdStatus(ctx context.Context, opts GlobalOptions, args []string) 
 	fmt.Fprintln(a.Stdout, "  Endpoints       :")
 	for _, ep := range sh.Endpoints {
 		fmt.Fprintf(a.Stdout, "    - %-14s %s:%d\n", ep.Kind, ep.Host, ep.Port)
+	}
+	return nil
+}
+
+// refreshWebLink saves the new link after the tunnel restarts.
+func refreshWebLink(ctx context.Context, rt *container.Runtime, store *state.Store, sh *state.Share) error {
+	if sh.Transport != state.TransportWeb || !rt.RefreshWebLink(ctx, sh) {
+		return nil
+	}
+	return store.SaveShare(sh)
+}
+
+func (a *App) cmdLimit(ctx context.Context, opts GlobalOptions, args []string) error {
+	fs := a.newFlagSet("limit", `USAGE:
+  colab-share limit [name] <units | 0>
+
+Sets the total compute units a share may spend, counting what it has used.
+When they run out, the share's runtimes stop.
+
+EXAMPLES:
+  colab-share limit alex 20
+  colab-share limit alex 0     Remove the limit
+`)
+	flagArgs, posArgs := reorderFlags(args, nil)
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return usageErr("%v", err)
+	}
+	if len(posArgs) < 1 || len(posArgs) > 2 {
+		return usageErr("usage: colab-share limit [name] <units | 0>")
+	}
+	units, err := parseUnits(posArgs[len(posArgs)-1])
+	if err != nil {
+		return err
+	}
+	store, sh, err := a.resolveOptionalShare(opts, posArgs[:len(posArgs)-1])
+	if err != nil {
+		return err
+	}
+	st, err := container.NewBrokerClient(sh.AdminPort, sh.AdminSecret).SetLimit(ctx, units)
+	if err != nil {
+		return failErr("update the limit for %q: %v", sh.Name, err)
+	}
+	sh.UnitLimit = units
+	if err := store.SaveShare(sh); err != nil {
+		return err
+	}
+	switch {
+	case opts.JSON:
+		return a.writeJSON(map[string]any{"share": sh.Name, "status": st})
+	case units == 0:
+		fmt.Fprintf(a.Stdout, "Removed the compute-unit limit for %q. It has used %.2f.\n", sh.Name, st.UnitsUsed)
+	case st.UnitsUsed >= units:
+		fmt.Fprintf(a.Stdout, "%q has already used %.2f compute units, so its runtimes are stopping.\n", sh.Name, st.UnitsUsed)
+	default:
+		fmt.Fprintf(a.Stdout, "%q can spend %g compute units and has used %.2f.\n", sh.Name, units, st.UnitsUsed)
 	}
 	return nil
 }
@@ -974,9 +1140,9 @@ func (a *App) cmdTTL(ctx context.Context, opts GlobalOptions, args []string) err
 		return a.writeJSON(map[string]any{"share": sh.Name, "status": st})
 	}
 	if st.ExpiresAt == nil {
-		fmt.Fprintf(a.Stdout, "Cleared auth TTL for %q (no automatic expiry).\n", sh.Name)
+		fmt.Fprintf(a.Stdout, "Cleared the timer for %q.\n", sh.Name)
 	} else {
-		fmt.Fprintf(a.Stdout, "Updated auth TTL for %q: expires at %s.\n", sh.Name, st.ExpiresAt.Local().Format(time.RFC3339))
+		fmt.Fprintf(a.Stdout, "%q now closes at %s and stops its runtimes.\n", sh.Name, st.ExpiresAt.Local().Format(time.RFC3339))
 	}
 	return nil
 }
@@ -986,9 +1152,9 @@ func (a *App) cmdLogs(ctx context.Context, opts GlobalOptions, args []string) er
   colab-share logs [name] [flags]
 
 FLAGS:
-  --component <sandbox|broker|tailscale>   Which container to inspect (default: sandbox)
-  --tail <n>                               Number of lines to show (default: 100)
-  -f, --follow                             Stream live logs
+  --component <name>   sandbox | broker | tailscale | web | tunnel (default: sandbox)
+  --tail <n>           Number of lines to show (default: 100)
+  -f, --follow         Stream live logs
 `)
 	var component string
 	var tail int
@@ -1025,8 +1191,16 @@ FLAGS:
 			return failErr("share %q does not use an isolated Tailscale node container", sh.Name)
 		}
 		target = sh.TSContainer
+	case "web", "tunnel":
+		if sh.WebContainer == "" {
+			return failErr("share %q has no web link", sh.Name)
+		}
+		target = sh.WebContainer
+		if strings.EqualFold(component, "tunnel") {
+			target = sh.TunnelContainer
+		}
 	default:
-		return usageErr("invalid --component %q (expected sandbox, broker, or tailscale)", component)
+		return usageErr("invalid --component %q (expected sandbox, broker, tailscale, web, or tunnel)", component)
 	}
 
 	return rt.Logs(ctx, target, tail, follow, a.Stdout, a.Stderr)

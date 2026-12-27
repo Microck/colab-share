@@ -2,7 +2,7 @@
 FROM docker.io/library/golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod ./
-COPY internal/broker/server.go internal/broker/proxy.go ./internal/broker/
+COPY internal/broker/server.go internal/broker/proxy.go internal/broker/meter.go ./internal/broker/
 COPY internal/broker/cmd/main.go ./internal/broker/cmd/main.go
 RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /colab-share-broker ./internal/broker/cmd
 

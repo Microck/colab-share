@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Colab</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="xterm.css">
+<link rel="stylesheet" href="style.css">
+<script src="wasm_exec.js" defer></script>
+<script src="app.js" type="module"></script>
+</head>
+<body>
+<header>
+  <h1 id="name"></h1>
+  <p id="info" role="status"></p>
+  <button id="upload" type="button" disabled>Upload</button>
+  <button id="files" type="button" disabled>Files</button>
+  <input id="picker" type="file" multiple hidden>
+</header>
+<main id="terminal"></main>
+<section id="message" role="alert" hidden>
+  <h2></h2>
+  <p></p>
+</section>
+<dialog id="browser" aria-labelledby="folder">
+  <form method="dialog">
+    <h2 id="folder"></h2>
+    <button>Close</button>
+  </form>
+  <ul></ul>
+</dialog>
+</body>
+</html>

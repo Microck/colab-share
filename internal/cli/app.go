@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"golang.org/x/term"
@@ -17,8 +18,20 @@ import (
 	"github.com/Microck/colab-share/internal/state"
 )
 
-// Version is overridden at release build time via -ldflags.
-var Version = "0.1.0-dev"
+// Version is set at release build time via -ldflags, which only works on a
+// variable with no computed value. Otherwise init uses Go's own record of the
+// module version, which covers `go install`.
+var Version string
+
+func init() {
+	if Version != "" {
+		return
+	}
+	Version = "dev"
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		Version = info.Main.Version
+	}
+}
 
 // ExitError carries a structured CLI exit code without printing stack traces.
 type ExitError struct {
@@ -67,13 +80,16 @@ type App struct {
 	SkipPublicIP  bool
 	ExtraHosts    []string
 	ColabURL      string
+	SelfPath      string // this program, for ssh to run as its ProxyCommand
 }
 
 func NewApp() *App {
+	self, _ := os.Executable()
 	return &App{
-		Stdin:  os.Stdin,
-		Stdout: os.Stdout,
-		Stderr: os.Stderr,
+		Stdin:    os.Stdin,
+		Stdout:   os.Stdout,
+		Stderr:   os.Stderr,
+		SelfPath: self,
 	}
 }
 
@@ -152,12 +168,16 @@ func (a *App) dispatch(ctx context.Context, args []string) error {
 		return a.cmdPauseResume(ctx, opts, rest, false)
 	case "ttl":
 		return a.cmdTTL(ctx, opts, rest)
+	case "limit":
+		return a.cmdLimit(ctx, opts, rest)
 	case "logs":
 		return a.cmdLogs(ctx, opts, rest)
 	case "down", "stop":
 		return a.cmdDown(ctx, opts, rest)
 	case "connect", "ssh":
 		return a.cmdConnect(ctx, opts, rest)
+	case "web-proxy": // ssh runs this. It isn't listed in the help.
+		return a.cmdWebProxy(ctx, rest)
 	default:
 		return usageErr("unknown command %q (run 'colab-share --help' to see available commands)", cmdName)
 	}
@@ -304,12 +324,13 @@ HOST COMMANDS:
   keys <ls|add|rm> [name] Manage authorized guest SSH keys live without restarting
   pause [name]            Block all Colab account calls from the guest
   resume [name]           Allow Colab calls again
-  ttl [name] <dur|0>      Update or clear a running share's auth expiry without restarting
-  logs [name]             View sandbox, broker, or tailscale container logs
+  ttl [name] <dur|0>      Change or clear when the share closes and stops its runtimes
+  limit [name] <units|0>  Change or remove the compute units the share may spend
+  logs [name]             View a container's logs
   down [name]             Stop the share and its Colab runtimes (--purge also wipes its files)
 
 GUEST COMMANDS:
-  connect <invite|name>   Auto-probe Tailscale and SSH routes, pin host key, and open SSH
+  connect <link|invite|name>  Pin the host key, pick a route, and open SSH
 
 GLOBAL FLAGS:
   --json                  Machine-readable JSON output on stdout
@@ -327,6 +348,7 @@ EXAMPLES:
   colab-share doctor
   colab-share up                              Start a share with auto-detected SSH/Tailscale
   colab-share up alex --github alexdev        Authorize a friend's GitHub SSH keys directly
+  colab-share up alex --web --limit 20 --ttl 4h   Print a link that opens in a browser
   colab-share up demo --transport tailscale-node --ttl 4h
   colab-share connect cs1_...                 Friend connects with auto route selection
   colab-share connect demo -- colab usage     Run one Colab command through a saved share

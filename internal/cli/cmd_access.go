@@ -7,16 +7,20 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/Microck/colab-share/internal/container"
 	"github.com/Microck/colab-share/internal/invite"
 	"github.com/Microck/colab-share/internal/sshkeys"
 	"github.com/Microck/colab-share/internal/state"
+	"github.com/Microck/colab-share/internal/web"
 )
 
 func (a *App) cmdInvite(ctx context.Context, opts GlobalOptions, args []string) error {
@@ -24,7 +28,7 @@ func (a *App) cmdInvite(ctx context.Context, opts GlobalOptions, args []string) 
   colab-share invite [name] [flags]
 
 FLAGS:
-  --format <fmt>     summary | token | ssh | ssh-config | pem | json (default: summary)
+  --format <fmt>     summary | link | token | ssh | ssh-config | pem | json (default: summary)
   --out <path>       Write output to a private file (0600)
   --rotate-key       Replace the ephemeral guest keypair live without restarting
 `)
@@ -44,6 +48,17 @@ FLAGS:
 	store, sh, err := a.resolveOptionalShare(opts, posArgs)
 	if err != nil {
 		return err
+	}
+
+	isWeb := sh.Transport == state.TransportWeb
+	if isWeb {
+		rt, err := container.DetectRuntime(ctx, sh.Runtime)
+		if err != nil {
+			return failErr("%v", err)
+		}
+		if err := refreshWebLink(ctx, rt, store, sh); err != nil {
+			return err
+		}
 	}
 
 	if rotateKey {
@@ -89,17 +104,34 @@ FLAGS:
 	if opts.JSON {
 		format = "json"
 	}
+	format = strings.ToLower(format)
+	switch {
+	case isWeb && sh.EphemeralKeySeed == "":
+		return failErr("the link's key was removed; run 'colab-share invite %s --rotate-key' to make a new one", sh.Name)
+	case isWeb && (format == "ssh" || format == "ssh-config"):
+		return usageErr("share %q has no SSH port; the guest can run 'colab-share connect <link> --ssh-config' instead", sh.Name)
+	case isWeb && format == "summary":
+		format = "link"
+	case !isWeb && format == "link":
+		return usageErr("share %q has no web link; start it with --web", sh.Name)
+	}
 	var output string
-	switch strings.ToLower(format) {
+	switch format {
+	case "link":
+		output = webLink(sh, token) + "\n"
 	case "json":
-		raw, err := json.MarshalIndent(map[string]any{
+		fields := map[string]any{
 			"share":           sh.Name,
 			"invite_token":    token,
 			"connect_command": "colab-share connect " + token,
 			"endpoints":       sh.Endpoints,
 			"host_public_key": sh.HostPublicKey,
 			"ephemeral_key":   sh.EphemeralKeySeed != "",
-		}, "", "  ")
+		}
+		if isWeb {
+			fields["link"] = webLink(sh, token)
+		}
+		raw, err := json.MarshalIndent(fields, "", "  ")
 		if err != nil {
 			return err
 		}
@@ -114,7 +146,7 @@ FLAGS:
 		if sh.EphemeralKeySeed != "" {
 			idHint = sh.Name + ".pem"
 		}
-		output = invite.RenderSSHCommand(sh.Endpoints[0], "colab", idHint, "") + "\n"
+		output = invite.RenderSSHCommand(sh.Endpoints[0], "colab", idHint, "", "") + "\n"
 	case "ssh-config":
 		if len(sh.Endpoints) == 0 {
 			return failErr("share %q has no endpoints", sh.Name)
@@ -123,7 +155,7 @@ FLAGS:
 		if sh.EphemeralKeySeed != "" {
 			idHint = "~/.ssh/colab-share-" + sh.Name + ".pem"
 		}
-		output = invite.RenderSSHConfig("colab-share-"+sh.Name, sh.Endpoints[0], "colab", idHint, "")
+		output = invite.RenderSSHConfig("colab-share-"+sh.Name, sh.Endpoints[0], "colab", idHint, "", "")
 	case "pem":
 		if sh.EphemeralKeySeed == "" {
 			return failErr("share %q uses guest-supplied public keys and has no ephemeral private key to export", sh.Name)
@@ -140,14 +172,14 @@ FLAGS:
 		if len(sh.Endpoints) > 0 {
 			if sh.EphemeralKeySeed != "" {
 				fmt.Fprintf(&b, "\nPlain ssh (zero install on friend's machine):\n  colab-share invite %s --format pem --out %s.pem\n  %s\n",
-					sh.Name, sh.Name, invite.RenderSSHCommand(sh.Endpoints[0], "colab", sh.Name+".pem", ""))
+					sh.Name, sh.Name, invite.RenderSSHCommand(sh.Endpoints[0], "colab", sh.Name+".pem", "", ""))
 			} else {
-				fmt.Fprintf(&b, "\nPlain ssh:\n  %s\n", invite.RenderSSHCommand(sh.Endpoints[0], "colab", "", ""))
+				fmt.Fprintf(&b, "\nPlain ssh:\n  %s\n", invite.RenderSSHCommand(sh.Endpoints[0], "colab", "", "", ""))
 			}
 		}
 		output = b.String()
 	default:
-		return usageErr("invalid --format %q (expected summary, token, ssh, ssh-config, pem, or json)", format)
+		return usageErr("invalid --format %q (expected summary, link, token, ssh, ssh-config, pem, or json)", format)
 	}
 
 	if outPath != "" {
@@ -348,7 +380,7 @@ func (a *App) cmdKeys(ctx context.Context, opts GlobalOptions, args []string) er
 
 func (a *App) cmdConnect(ctx context.Context, opts GlobalOptions, args []string) error {
 	fs := a.newFlagSet("connect", `USAGE:
-  colab-share connect <invite-token | saved-name> [flags] [-- command [args...]]
+  colab-share connect <link | invite-token | saved-name> [flags] [-- command [args...]]
 
 FLAGS:
   --save-only              Save profile and print ssh/scp/config details without connecting
@@ -408,6 +440,12 @@ FLAGS:
 	}
 
 	target := strings.TrimSpace(posArgs[0])
+	if strings.HasPrefix(target, "https://") {
+		_, target, _ = strings.Cut(target, "#")
+		if !invite.IsToken(target) {
+			return usageErr("the link is incomplete; copy all of it, including everything after the #, and put it in quotes")
+		}
+	}
 	var profile *state.ConnectionProfile
 
 	if invite.IsToken(target) {
@@ -473,7 +511,7 @@ FLAGS:
 		if chosen != nil {
 			ep = chosen.Endpoint
 		}
-		cfgPath, includeHint, err := writeUserSSHConfig(profile.Name, ep, profile.User, profile.IdentityPath, profile.KnownHosts)
+		cfgPath, includeHint, err := writeUserSSHConfig(profile.Name, ep, profile.User, profile.IdentityPath, profile.KnownHosts, a.proxyCommand(ep))
 		if err != nil {
 			return failErr("write ssh config: %v", err)
 		}
@@ -490,7 +528,7 @@ FLAGS:
 		if chosen != nil {
 			ep = chosen.Endpoint
 		}
-		sshCmd := invite.RenderSSHCommand(ep, profile.User, profile.IdentityPath, profile.KnownHosts)
+		sshCmd := invite.RenderSSHCommand(ep, profile.User, profile.IdentityPath, profile.KnownHosts, a.proxyCommand(ep))
 		if opts.JSON {
 			return a.writeJSON(map[string]any{
 				"profile":     profile,
@@ -543,6 +581,9 @@ FLAGS:
 	if profile.IdentityPath != "" {
 		sshArgs = append(sshArgs, "-i", profile.IdentityPath, "-o", "IdentitiesOnly=yes")
 	}
+	if proxy := a.proxyCommand(chosen.Endpoint); proxy != "" {
+		sshArgs = append(sshArgs, "-o", "ProxyCommand="+proxy)
+	}
 	if chosen.Endpoint.Port != 22 {
 		sshArgs = append(sshArgs, "-p", fmt.Sprintf("%d", chosen.Endpoint.Port))
 	}
@@ -574,7 +615,39 @@ FLAGS:
 	return nil
 }
 
-func writeUserSSHConfig(name string, ep state.Endpoint, user, identityPath, knownHostsPath string) (string, bool, error) {
+// proxyCommand lets ssh reach a share that has only a web link.
+func (a *App) proxyCommand(ep state.Endpoint) string {
+	if ep.Kind != "web" {
+		return ""
+	}
+	self := strings.ReplaceAll(a.SelfPath, "%", "%%") // ssh expands % itself
+	if runtime.GOOS == "windows" {
+		return `"` + self + `" web-proxy ` + ep.Host
+	}
+	return invite.ShellQuote(self) + " web-proxy " + ep.Host
+}
+
+// cmdWebProxy connects ssh's standard input and output to a share's web link.
+func (a *App) cmdWebProxy(ctx context.Context, args []string) error {
+	if len(args) != 1 {
+		return usageErr("usage: colab-share web-proxy <host>")
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	conn, err := web.Dial(dialCtx, args[0])
+	cancel()
+	if err != nil {
+		return failErr("%v", err)
+	}
+	defer conn.Close()
+	// Return when either side ends. ssh closes its side when the session is over.
+	done := make(chan error, 2)
+	go func() { _, err := io.Copy(conn, a.Stdin); done <- err }()
+	go func() { _, err := io.Copy(a.Stdout, conn); done <- err }()
+	<-done
+	return nil
+}
+
+func writeUserSSHConfig(name string, ep state.Endpoint, user, identityPath, knownHostsPath, proxyCommand string) (string, bool, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", false, err
@@ -584,7 +657,7 @@ func writeUserSSHConfig(name string, ep state.Endpoint, user, identityPath, know
 		return "", false, err
 	}
 	target := filepath.Join(confDir, "colab-share-"+name+".conf")
-	block := invite.RenderSSHConfig("colab-share-"+name, ep, user, identityPath, knownHostsPath)
+	block := invite.RenderSSHConfig("colab-share-"+name, ep, user, identityPath, knownHostsPath, proxyCommand)
 	if err := state.WritePrivateFile(target, []byte(block)); err != nil {
 		return "", false, err
 	}

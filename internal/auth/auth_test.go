@@ -163,3 +163,38 @@ func TestImportChecksGrantedScopes(t *testing.T) {
 		}
 	}
 }
+
+func TestFindsInstalledColabCLI(t *testing.T) {
+	root := t.TempDir()
+	packages := filepath.Join(root, "tool", "lib", "python3.12", "site-packages", "colab_cli")
+	bin := filepath.Join(root, "bin")
+	for _, dir := range []string{packages, filepath.Join(root, "tool", "bin"), bin} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := filepath.Join(packages, "oauth_config.json")
+	command := filepath.Join(root, "tool", "bin", "colab")
+	for path, text := range map[string]string{
+		config:  `{"installed":{"client_id":"cid","client_secret":"csec"}}`,
+		command: "#!/bin/sh\n",
+	} {
+		if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// uv and pipx link the command from a shared directory.
+	if err := os.Symlink(command, filepath.Join(bin, "colab")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("COLAB_SHARE_OAUTH_CONFIG", "")
+	flow, err := StartRemoteFlow(false, Endpoints{})
+	if err != nil || flow.ClientID != "cid" {
+		t.Fatalf("%+v %v", flow, err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if _, err := StartRemoteFlow(false, Endpoints{}); err == nil || !strings.Contains(err.Error(), "pip install google-colab-cli") {
+		t.Fatalf("unhelpful error: %v", err)
+	}
+}

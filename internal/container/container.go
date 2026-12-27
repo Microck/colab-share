@@ -54,6 +54,8 @@ type LiveStatus struct {
 	BrokerState    string         `json:"broker_state"`
 	TSRunning      bool           `json:"ts_running,omitempty"`
 	TSState        string         `json:"ts_state,omitempty"`
+	WebState       string         `json:"web_state,omitempty"`
+	TunnelState    string         `json:"tunnel_state,omitempty"`
 	ActiveSSHSess  int            `json:"active_ssh_sessions"`
 	Broker         *broker.Status `json:"broker,omitempty"`
 	BrokerError    string         `json:"broker_error,omitempty"`
@@ -208,6 +210,9 @@ func (r *Runtime) StartShare(ctx context.Context, opts StartOptions) error {
 	for _, hostMap := range opts.ExtraHosts {
 		brokerArgs = append(brokerArgs, "--add-host", hostMap)
 	}
+	if sh.UnitLimit > 0 {
+		brokerArgs = append(brokerArgs, "-e", fmt.Sprintf("COLAB_SHARE_LIMIT=%g", sh.UnitLimit))
+	}
 	if opts.ColabURL != "" {
 		brokerArgs = append(brokerArgs, "-e", "COLAB_SHARE_COLAB_URL="+opts.ColabURL)
 	}
@@ -260,14 +265,14 @@ func (r *Runtime) StartShare(ctx context.Context, opts StartOptions) error {
 	if sh.Transport == state.TransportTailscaleNode {
 		sandboxArgs = append(sandboxArgs, "--network", "container:"+sh.TSContainer)
 	} else {
-		bind := sh.BindIP
-		if bind == "" {
-			bind = "0.0.0.0"
+		sandboxArgs = append(sandboxArgs, "--network", sh.NetworkName, "--hostname", "sandbox")
+		if sh.Transport != state.TransportWeb {
+			bind := sh.BindIP
+			if bind == "" {
+				bind = "0.0.0.0"
+			}
+			sandboxArgs = append(sandboxArgs, "-p", fmt.Sprintf("%s:%d:2222", bind, sh.Port))
 		}
-		sandboxArgs = append(sandboxArgs,
-			"--network", sh.NetworkName,
-			"-p", fmt.Sprintf("%s:%d:2222", bind, sh.Port),
-		)
 		for _, hostMap := range opts.ExtraHosts {
 			sandboxArgs = append(sandboxArgs, "--add-host", hostMap)
 		}
@@ -279,11 +284,12 @@ func (r *Runtime) StartShare(ctx context.Context, opts StartOptions) error {
 	}
 
 	// Wait until sshd is accepting connections before returning to the user.
-	if sh.Transport == state.TransportTailscaleNode {
+	switch sh.Transport {
+	case state.TransportTailscaleNode, state.TransportWeb:
 		if err := r.waitContainerSSH(ctx, sh.SandboxContainer, 15*time.Second); err != nil {
 			return err
 		}
-	} else {
+	default:
 		probeHost := sh.BindIP
 		if probeHost == "" || probeHost == "0.0.0.0" || probeHost == "::" {
 			probeHost = "127.0.0.1"
@@ -293,6 +299,9 @@ func (r *Runtime) StartShare(ctx context.Context, opts StartOptions) error {
 		}
 	}
 
+	if sh.Transport == state.TransportWeb {
+		return r.startWeb(ctx, opts)
+	}
 	return nil
 }
 
@@ -399,6 +408,10 @@ func (r *Runtime) InspectShare(ctx context.Context, sh *state.Share) LiveStatus 
 	if sh.TSContainer != "" {
 		live.TSState, live.TSRunning = r.containerState(ctx, sh.TSContainer)
 	}
+	if sh.WebContainer != "" {
+		live.WebState, _ = r.containerState(ctx, sh.WebContainer)
+		live.TunnelState, _ = r.containerState(ctx, sh.TunnelContainer)
+	}
 	if live.SandboxRunning {
 		live.ActiveSSHSess = r.countSSHSessions(ctx, sh.SandboxContainer)
 	}
@@ -426,7 +439,7 @@ func (r *Runtime) StopShare(ctx context.Context, sh *state.Share, store *state.S
 			failures = append(failures, err)
 		}
 	}
-	for _, name := range []string{sh.SandboxContainer, sh.BrokerContainer, sh.TSContainer} {
+	for _, name := range []string{sh.TunnelContainer, sh.WebContainer, sh.SandboxContainer, sh.BrokerContainer, sh.TSContainer} {
 		remove(name, "rm", "-fv")
 	}
 	remove(sh.NetworkName, "network", "rm")
@@ -522,7 +535,7 @@ func (r *Runtime) buildBrokerImage(ctx context.Context, tag string, out io.Write
 		}
 		return os.WriteFile(filepath.Join(tmpDir, dst), data, 0o644)
 	}
-	for _, name := range []string{"server.go", "proxy.go"} {
+	for _, name := range []string{"server.go", "proxy.go", "meter.go"} {
 		if err := copyEmbedded(name, filepath.Join("internal", "broker", name)); err != nil {
 			return err
 		}

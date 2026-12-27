@@ -40,6 +40,7 @@ type Config struct {
 	BrokerSecret string
 	AdminSecret  string
 	ExpiresAt    *time.Time
+	Limit        float64 // compute units, 0 for no limit
 	PolicyPath   string
 	ColabURL     string // defaults to Colab's own site
 	HTTPClient   *http.Client
@@ -57,6 +58,9 @@ type Status struct {
 	RefreshCount        int64      `json:"refresh_count"`
 	LastRequestAt       *time.Time `json:"last_request_at,omitempty"`
 	Scopes              []string   `json:"scopes,omitempty"`
+	UnitLimit           float64    `json:"unit_limit,omitempty"`
+	UnitsUsed           float64    `json:"units_used"`
+	UnitsPerHour        float64    `json:"units_per_hour"`
 }
 
 // Server makes Colab calls for one share and enforces the host's pause and TTL
@@ -68,8 +72,11 @@ type Server struct {
 	nowFn       func() time.Time
 
 	// inflight is read-held during guest calls and write-held by release.
-	// Take it before mu.
-	inflight sync.RWMutex
+	// allocating covers starting a runtime and reading the meter.
+	// Take them in this order, before mu.
+	inflight   sync.RWMutex
+	allocating sync.Mutex
+	wake       chan struct{}
 
 	mu sync.Mutex
 	accessPolicy
@@ -127,7 +134,7 @@ func New(cfg Config) (*Server, error) {
 		Transport:     client.Transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	policy := accessPolicy{ExpiresAt: cfg.ExpiresAt}
+	policy := accessPolicy{ExpiresAt: cfg.ExpiresAt, spending: spending{Limit: cfg.Limit}}
 	if cfg.PolicyPath != "" {
 		raw, err := os.ReadFile(cfg.PolicyPath)
 		if err == nil {
@@ -138,16 +145,20 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
-	return &Server{cfg: cfg, client: client, colabClient: colabClient, nowFn: nowFn, accessPolicy: policy}, nil
+	return &Server{cfg: cfg, client: client, colabClient: colabClient, nowFn: nowFn, wake: make(chan struct{}, 1), accessPolicy: policy}, nil
 }
 
 // Keep the absolute deadline across broker restarts, including an explicit clear.
-// Runtimes and Pending also survive restarts so `down` can still stop them.
+// Runtimes and Started also survive restarts so the share can still stop them.
 type accessPolicy struct {
 	Paused    bool       `json:"paused"`
 	ExpiresAt *time.Time `json:"expires_at"`
 	Runtimes  []string   `json:"runtimes,omitempty"`
-	Pending   []string   `json:"pending,omitempty"`
+	Pending   []string   `json:"pending,omitempty"` // notebooks seen unassigned
+
+	// Notebooks sent to Colab for a runtime with no clear answer yet, and when.
+	Started map[string]time.Time `json:"started,omitempty"`
+	spending
 }
 
 // changePolicy applies a change only after saving it. The callback must replace
@@ -193,6 +204,7 @@ func (s *Server) updatePolicy(w http.ResponseWriter, change func(*accessPolicy))
 func (s *Server) GuestHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("GET /share", s.handlePageStatus)
 	mux.HandleFunc("GET /tun/m/ccu-info", s.guest(s.handleUsage))
 	mux.HandleFunc("GET /tun/m/assignments", s.guest(s.handleAssignments))
 	mux.HandleFunc("GET /tun/m/assign", s.guest(s.handleAssign))
@@ -214,6 +226,7 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("POST /pause", s.admin(s.handleAdminPauseResume))
 	mux.HandleFunc("POST /resume", s.admin(s.handleAdminPauseResume))
 	mux.HandleFunc("POST /ttl", s.admin(s.handleAdminTTL))
+	mux.HandleFunc("POST /limit", s.admin(s.handleAdminLimit))
 	mux.HandleFunc("POST /release", s.admin(s.handleAdminRelease))
 	return mux
 }
@@ -325,6 +338,7 @@ func (s *Server) handleAdminTTL(w http.ResponseWriter, r *http.Request) {
 			p.ExpiresAt = &t
 		}
 	})
+	s.recheck()
 }
 
 // Status returns a snapshot of broker state without any secret fields.
@@ -339,6 +353,9 @@ func (s *Server) Status() Status {
 		RequestCount: s.requestCount,
 		RefreshCount: s.refreshCount,
 		Scopes:       s.cfg.Auth.Scopes,
+		UnitLimit:    s.Limit,
+		UnitsUsed:    s.Used,
+		UnitsPerHour: s.Rate,
 	}
 	if s.ExpiresAt != nil {
 		exp := *s.ExpiresAt

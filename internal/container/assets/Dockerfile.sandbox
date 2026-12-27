@@ -35,9 +35,10 @@ RUN site="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
     && rm /tmp/colab_share_client.py
 
 COPY sshd_config /etc/colab-share/sshd_config
+COPY web-tmux.conf /etc/colab-share/web-tmux.conf
 COPY motd.sh /etc/profile.d/colab-share-motd.sh
 COPY entrypoint-sandbox.sh /usr/local/bin/colab-share-entrypoint.sh
-RUN chmod 0644 /etc/colab-share/sshd_config /etc/profile.d/colab-share-motd.sh \
+RUN chmod 0644 /etc/colab-share/sshd_config /etc/colab-share/web-tmux.conf /etc/profile.d/colab-share-motd.sh \
     && chmod 0755 /usr/local/bin/colab-share-entrypoint.sh \
     && mkdir -p /etc/colab-share/auth /etc/colab-share/private/hostkey && chmod 0700 /etc/colab-share/private
 

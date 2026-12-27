@@ -26,6 +26,7 @@ def refuse(message: str):
 class BrokerSession(requests.Session):
     def __init__(self, secret: str):
         super().__init__()
+        self.last_notice = None
         self.headers["Authorization"] = f"Bearer {secret}"
         # Proxy settings or a .netrc in the guest's home must not change this route.
         self.trust_env = False
@@ -37,6 +38,10 @@ class BrokerSession(requests.Session):
             response = super().request(method, url, **kwargs)
         except requests.ConnectionError:
             refuse("Could not reach the host's broker. The host may have stopped this share.")
+        notice = response.headers.get("X-Colab-Share-Notice")
+        if notice and notice != self.last_notice:
+            self.last_notice = notice
+            print(f"[colab-share] {notice}", file=sys.stderr)
         # Exit here because the CLI would hide the host's reason in a traceback.
         if response.headers.get("X-Colab-Share-Denied"):
             refuse(f"Request refused: {response.json()['error_description']}")
