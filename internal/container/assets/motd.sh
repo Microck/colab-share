@@ -12,7 +12,7 @@ if [ -z "${COLAB_SHARE_MOTD_SHOWN:-}" ]; then
     _share_name="${COLAB_SHARE_NAME:-sandbox}"
   fi
   printf "\ncolab-share (%s) - Google Colab CLI sandbox\n" "$_share_name"
-  printf "Auth: brokered via host (refresh token never stored in sandbox)\n\n"
+  printf "Colab calls go through the host. This sandbox has no Google token.\n\n"
   printf "  colab usage                     check compute units\n"
   printf "  colab new -s gpu --gpu T4       allocate a runtime (T4, L4, A100, H100)\n"
   printf "  colab ssh -s gpu                open a shell on the Colab VM\n"

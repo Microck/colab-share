@@ -41,6 +41,7 @@ type StartOptions struct {
 	Rebuild     bool
 	TSAuthKey   string
 	ExtraHosts  []string
+	ColabURL    string
 	ProgressOut io.Writer
 	OnTSAuthURL func(url string)
 }
@@ -206,6 +207,9 @@ func (r *Runtime) StartShare(ctx context.Context, opts StartOptions) error {
 	}
 	for _, hostMap := range opts.ExtraHosts {
 		brokerArgs = append(brokerArgs, "--add-host", hostMap)
+	}
+	if opts.ColabURL != "" {
+		brokerArgs = append(brokerArgs, "-e", "COLAB_SHARE_COLAB_URL="+opts.ColabURL)
 	}
 	brokerArgs = append(brokerArgs, brokerTag)
 
@@ -518,8 +522,10 @@ func (r *Runtime) buildBrokerImage(ctx context.Context, tag string, out io.Write
 		}
 		return os.WriteFile(filepath.Join(tmpDir, dst), data, 0o644)
 	}
-	if err := copyEmbedded("server.go", filepath.Join("internal", "broker", "server.go")); err != nil {
-		return err
+	for _, name := range []string{"server.go", "proxy.go"} {
+		if err := copyEmbedded(name, filepath.Join("internal", "broker", name)); err != nil {
+			return err
+		}
 	}
 	if err := copyEmbedded("cmd/main.go", filepath.Join("internal", "broker", "cmd", "main.go")); err != nil {
 		return err

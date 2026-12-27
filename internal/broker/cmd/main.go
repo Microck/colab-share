@@ -51,6 +51,7 @@ func main() {
 		BrokerSecret: brokerSecret,
 		AdminSecret:  adminSecret,
 		ExpiresAt:    expiresAt,
+		ColabURL:     os.Getenv("COLAB_SHARE_COLAB_URL"),
 	})
 	if err != nil {
 		log.Fatalf("init broker: %v", err)

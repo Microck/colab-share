@@ -5,7 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PYTHON_KEYRING_BACKEND=colab_share_keyring.BrokerKeyring
+    PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -25,9 +25,14 @@ RUN groupadd -g 1000 colab \
 
 RUN pip install --no-cache-dir google-colab-cli==0.8.1
 
-COPY colab_share_keyring /opt/colab-share/keyring
-RUN pip install --no-cache-dir --no-deps /opt/colab-share/keyring \
-    && rm -rf /opt/colab-share/keyring
+# `colab ssh` starts a second copy with `python -m colab_cli.cli`, so replacing the
+# colab command is not enough. Hook the module that owns the shared client. Check
+# this against the new source before changing the pinned version.
+COPY colab_share_client.py /tmp/colab_share_client.py
+RUN site="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && install -m 0644 /tmp/colab_share_client.py "$site/colab_share_client.py" \
+    && printf '\n\nfrom colab_share_client import connect\n\nconnect(state)\n' >> "$site/colab_cli/common.py" \
+    && rm /tmp/colab_share_client.py
 
 COPY sshd_config /etc/colab-share/sshd_config
 COPY motd.sh /etc/profile.d/colab-share-motd.sh

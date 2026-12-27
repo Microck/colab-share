@@ -1,153 +1,363 @@
 package broker
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 )
 
-func TestBrokerCachingRefreshPauseAndTTL(t *testing.T) {
-	var upstreamCalls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "bad form", http.StatusBadRequest)
-			return
-		}
-		if r.Form.Get("refresh_token") != "real-host-refresh-token" {
+// fakeColab keeps real assignment state, so tests can check what was started and
+// stopped instead of which calls were made. "host-gpu" belongs to the host.
+type fakeColab struct {
+	*httptest.Server
+	mu         sync.Mutex
+	refreshes  int
+	calls      int
+	runtimes   map[string]string // endpoint to notebook ID
+	loseReply  bool              // start the runtime but answer 503
+	failStop   bool
+	redirectTo string
+}
+
+func newFakeColab(t *testing.T) *fakeColab {
+	f := &fakeColab{runtimes: map[string]string{"host-gpu": "host-notebook"}}
+	reply := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Set-Cookie", "SID=host-cookie")
+		fmt.Fprint(w, ")]}'\n")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	runtime := func(endpoint string) map[string]any {
+		return map[string]any{"endpoint": endpoint, "runtimeProxyInfo": map[string]any{"token": "proxy-" + endpoint}}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("refresh_token") != "host-refresh" {
 			http.Error(w, "bad refresh token", http.StatusUnauthorized)
 			return
 		}
-		n := upstreamCalls.Add(1)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token": fmt.Sprintf("ya29.minted-%d", n),
-			"expires_in":   3600,
-			"token_type":   "Bearer",
-			"scope":        "openid https://www.googleapis.com/auth/colaboratory",
-		})
+		f.refreshes++
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": fmt.Sprintf("ya29.%d", f.refreshes), "expires_in": 3600})
+	})
+	mux.HandleFunc("GET /tun/m/ccu-info", func(w http.ResponseWriter, r *http.Request) {
+		if f.redirectTo != "" {
+			http.Redirect(w, r, f.redirectTo, http.StatusFound)
+			return
+		}
+		reply(w, map[string]any{"currentBalance": 88.5})
+	})
+	mux.HandleFunc("GET /tun/m/assignments", func(w http.ResponseWriter, r *http.Request) {
+		list := []any{}
+		for endpoint := range f.runtimes {
+			list = append(list, runtime(endpoint))
+		}
+		reply(w, map[string]any{"assignments": list})
+	})
+	mux.HandleFunc("/tun/m/assign", func(w http.ResponseWriter, r *http.Request) {
+		notebook := r.URL.Query().Get("nbh")
+		for endpoint, nb := range f.runtimes {
+			if nb == notebook {
+				reply(w, runtime(endpoint))
+				return
+			}
+		}
+		if r.Method == http.MethodGet {
+			reply(w, map[string]any{"token": "xsrf"})
+			return
+		}
+		if r.Header.Get("X-Goog-Colab-Token") != "xsrf" || r.URL.Query().Get("accelerator") == "H100" {
+			http.Error(w, "refused", http.StatusBadRequest)
+			return
+		}
+		f.runtimes["run-"+notebook] = notebook
+		if f.loseReply {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		reply(w, runtime("run-"+notebook))
+	})
+	mux.HandleFunc("/tun/m/unassign/{endpoint}", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			reply(w, map[string]any{"token": "stop-xsrf"})
+			return
+		}
+		if f.failStop || r.Header.Get("X-Goog-Colab-Token") != "stop-xsrf" {
+			http.Error(w, "refused", http.StatusInternalServerError)
+			return
+		}
+		delete(f.runtimes, r.PathValue("endpoint"))
+		reply(w, map[string]any{})
+	})
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if r.URL.Path != "/token" {
+			f.calls++
+			if r.Header.Get("Authorization") != fmt.Sprintf("Bearer ya29.%d", f.refreshes) {
+				http.Error(w, "bad token", http.StatusUnauthorized)
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
 	}))
-	defer upstream.Close()
+	t.Cleanup(f.Close)
+	return f
+}
 
-	now := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
-	exp := now.Add(2 * time.Hour)
+type testBroker struct {
+	*Server
+	t *testing.T
+}
 
-	srv, err := New(Config{
-		Auth: AuthConfig{
-			ClientID:     "cid",
-			ClientSecret: "csec",
-			RefreshToken: "real-host-refresh-token",
-			TokenURI:     upstream.URL,
-			Email:        "host@example.com",
-		},
+func startBroker(t *testing.T, f *fakeColab, change func(*Config)) testBroker {
+	t.Helper()
+	cfg := Config{
+		Auth:         AuthConfig{ClientID: "cid", RefreshToken: "host-refresh", TokenURI: f.URL + "/token"},
 		BrokerSecret: "guest-secret",
 		AdminSecret:  "admin-secret",
-		ExpiresAt:    &exp,
-		Now:          func() time.Time { return now },
+		ColabURL:     f.URL,
+	}
+	if change != nil {
+		change(&cfg)
+	}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return testBroker{s, t}
+}
+
+func (b testBroker) send(h http.Handler, secret, method, path, xsrf string, want int) string {
+	b.t.Helper()
+	req := httptest.NewRequest(method, path, nil)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("X-Goog-Colab-Token", xsrf)
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	body := resp.Body.String()
+	if resp.Code != want {
+		b.t.Fatalf("%s %s: got %d, want %d: %s", method, path, resp.Code, want, body)
+	}
+	// Every response in every test must keep the host's login private.
+	seen := fmt.Sprint(resp.Header()) + body
+	for _, secret := range []string{"ya29.", "host-refresh", "host-cookie"} {
+		if strings.Contains(seen, secret) {
+			b.t.Fatalf("%s %s exposed %q: %s", method, path, secret, seen)
+		}
+	}
+	return body
+}
+
+func (b testBroker) guestCall(method, path, xsrf string, want int) string {
+	b.t.Helper()
+	return b.send(b.GuestHandler(), "guest-secret", method, path, xsrf, want)
+}
+
+func (b testBroker) adminCall(path string) string {
+	b.t.Helper()
+	return b.send(b.AdminHandler(), "admin-secret", http.MethodPost, path, "", 200)
+}
+
+func (b testBroker) release() ReleaseResult {
+	b.t.Helper()
+	var result ReleaseResult
+	if err := json.Unmarshal([]byte(b.adminCall("/release")), &result); err != nil {
+		b.t.Fatal(err)
+	}
+	return result
+}
+
+func TestGuestCannotReachBeyondTheShare(t *testing.T) {
+	f := newFakeColab(t)
+	b := startBroker(t, f, nil)
+
+	b.send(b.GuestHandler(), "wrong", http.MethodGet, "/tun/m/ccu-info", "", 401)
+	b.send(b.AdminHandler(), "guest-secret", http.MethodPost, "/release", "", 401)
+	for _, path := range []string{
+		"/token", "/v1beta/runtimes", "/tun/m/credentials-propagation/host-gpu",
+		"/tun/m/ccu-info/../credentials-propagation/host-gpu",
+		"/tun/m/unassign/host-gpu", "/tun/m/unassign/..%2Fassignments",
+	} {
+		method := http.MethodPost
+		if strings.Contains(path, "..") {
+			method = http.MethodGet
+		}
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer guest-secret")
+		resp := httptest.NewRecorder()
+		b.GuestHandler().ServeHTTP(resp, req)
+		if resp.Code < 300 {
+			t.Fatalf("%s was allowed: %s", path, resp.Body)
+		}
+	}
+	b.guestCall(http.MethodPost, "/tun/m/assign?nbh=never-looked-up", "xsrf", 403)
+	if f.calls != 0 {
+		t.Fatalf("refused requests reached Colab %d times", f.calls)
+	}
+
+	// Knowing the host's notebook ID must not hand over the host's runtime.
+	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=host-notebook", "", 403)
+	if list := b.guestCall(http.MethodGet, "/tun/m/assignments", "", 200); strings.Contains(list, "host-gpu") {
+		t.Fatalf("host runtime is visible: %s", list)
+	}
+
+	leaked := false
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { leaked = true }))
+	defer other.Close()
+	f.redirectTo = other.URL
+	b.guestCall(http.MethodGet, "/tun/m/ccu-info", "", 502)
+	if leaked {
+		t.Fatal("followed a redirect")
+	}
+}
+
+func TestGuestRunsAndStopsOwnRuntime(t *testing.T) {
+	f := newFakeColab(t)
+	b := startBroker(t, f, nil)
+
+	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=a", "", 200)
+	b.guestCall(http.MethodPost, "/tun/m/assign?nbh=a&accelerator=T4", "xsrf", 200)
+	list := b.guestCall(http.MethodGet, "/tun/m/assignments", "", 200)
+	if !strings.Contains(list, "proxy-run-a") || strings.Contains(list, "host-gpu") {
+		t.Fatalf("unexpected runtime list: %s", list)
+	}
+	// The CLI looks the notebook up again if it missed the first answer.
+	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=a", "", 200)
+
+	b.guestCall(http.MethodGet, "/tun/m/unassign/run-a", "", 200)
+	b.guestCall(http.MethodPost, "/tun/m/unassign/run-a", "stop-xsrf", 200)
+	b.guestCall(http.MethodGet, "/tun/m/unassign/run-a", "", 403)
+
+	// A refused allocation leaves nothing to clean up.
+	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=b", "", 200)
+	b.guestCall(http.MethodPost, "/tun/m/assign?nbh=b&accelerator=H100", "xsrf", 400)
+	if len(b.Pending) != 0 || len(b.Runtimes) != 0 {
+		t.Fatalf("stale records: %+v", b.accessPolicy)
+	}
+	for i := range maxPending + 5 {
+		b.guestCall(http.MethodGet, fmt.Sprintf("/tun/m/assign?nbh=retry-%d", i), "", 200)
+	}
+	if len(b.Pending) != maxPending || b.Pending[maxPending-1] != fmt.Sprintf("retry-%d", maxPending+4) {
+		t.Fatalf("pending list is wrong: %v", b.Pending)
+	}
+}
+
+func TestPauseExpiryAndTokenRefresh(t *testing.T) {
+	f := newFakeColab(t)
+	now := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
+	expires := now.Add(2 * time.Hour)
+	b := startBroker(t, f, func(c *Config) {
+		c.ExpiresAt = &expires
+		c.Now = func() time.Time { return now }
 	})
-	if err != nil {
-		t.Fatalf("New broker: %v", err)
-	}
+	usage := func(want int) { t.Helper(); b.guestCall(http.MethodGet, "/tun/m/ccu-info", "", want) }
 
-	guestSrv := httptest.NewServer(srv.GuestHandler())
-	defer guestSrv.Close()
-	adminSrv := httptest.NewServer(srv.AdminHandler())
-	defer adminSrv.Close()
-
-	// 1. Unauthorized guest request must fail.
-	resp, err := http.Post(guestSrv.URL+"/token", "application/x-www-form-urlencoded", strings.NewReader("refresh_token=wrong"))
-	if err != nil {
-		t.Fatalf("unauthorized post: %v", err)
+	usage(200)
+	usage(200)
+	if f.refreshes != 1 {
+		t.Fatalf("token was not cached: %d refreshes", f.refreshes)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", resp.StatusCode)
-	}
-
-	// 2. Authorized Bearer request mints token and NEVER leaks refresh_token.
-	mint := func(useForm bool) (*TokenPayload, int) {
-		var req *http.Request
-		if useForm {
-			form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"guest-secret"}}
-			req, _ = http.NewRequest(http.MethodPost, guestSrv.URL+"/token", strings.NewReader(form.Encode()))
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		} else {
-			req, _ = http.NewRequest(http.MethodPost, guestSrv.URL+"/token", nil)
-			req.Header.Set("Authorization", "Bearer guest-secret")
-		}
-		r, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("mint request: %v", err)
-		}
-		defer r.Body.Close()
-		var p TokenPayload
-		_ = json.NewDecoder(r.Body).Decode(&p)
-		return &p, r.StatusCode
-	}
-
-	p1, code := mint(false)
-	if code != http.StatusOK || p1.AccessToken != "ya29.minted-1" {
-		t.Fatalf("first mint failed: code=%d payload=%+v", code, p1)
-	}
-
-	// 3. Second request via google-auth form refresh_token hits cache (no extra upstream call).
-	p2, code := mint(true)
-	if code != http.StatusOK || p2.AccessToken != "ya29.minted-1" {
-		t.Fatalf("cached mint failed: code=%d payload=%+v", code, p2)
-	}
-	if upstreamCalls.Load() != 1 {
-		t.Fatalf("expected 1 upstream refresh, got %d", upstreamCalls.Load())
-	}
-
-	// 4. Advance clock past 55m skew -> triggers second upstream refresh.
 	now = now.Add(56 * time.Minute)
-	p3, code := mint(false)
-	if code != http.StatusOK || p3.AccessToken != "ya29.minted-2" {
-		t.Fatalf("refreshed mint failed: code=%d payload=%+v", code, p3)
+	usage(200)
+	if f.refreshes != 2 {
+		t.Fatalf("token was not refreshed: %d refreshes", f.refreshes)
 	}
-	if upstreamCalls.Load() != 2 {
-		t.Fatalf("expected 2 upstream refreshes, got %d", upstreamCalls.Load())
+	b.adminCall("/pause")
+	usage(403)
+	b.adminCall("/resume")
+	usage(200)
+	now = expires
+	usage(403)
+	if got := b.Status().RequestCount; got != 4 {
+		t.Fatalf("counted %d requests, want 4", got)
 	}
+}
 
-	// 5. Host pauses share via admin endpoint -> guest immediately gets 403.
-	pauseReq, _ := http.NewRequest(http.MethodPost, adminSrv.URL+"/pause", nil)
-	pauseReq.Header.Set("Authorization", "Bearer admin-secret")
-	pr, err := http.DefaultClient.Do(pauseReq)
-	if err != nil {
-		t.Fatalf("pause request: %v", err)
-	}
-	pr.Body.Close()
-	if pr.StatusCode != http.StatusOK {
-		t.Fatalf("pause returned %d", pr.StatusCode)
-	}
+func TestReleaseStopsOnlyTheShareRuntimes(t *testing.T) {
+	f := newFakeColab(t)
+	policy := filepath.Join(t.TempDir(), "policy.json")
+	persist := func(c *Config) { c.PolicyPath = policy }
+	b := startBroker(t, f, persist)
 
-	_, code = mint(false)
-	if code != http.StatusForbidden {
-		t.Fatalf("expected 403 while paused, got %d", code)
+	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=a", "", 200)
+	b.guestCall(http.MethodPost, "/tun/m/assign?nbh=a", "xsrf", 200)
+	// Colab starts this one, but its answer is lost.
+	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=b", "", 200)
+	f.loseReply = true
+	b.guestCall(http.MethodPost, "/tun/m/assign?nbh=b", "xsrf", 503)
+
+	b = startBroker(t, f, persist) // records must survive a broker restart
+	f.failStop = true
+	if got := b.release(); len(got.Failed) != 2 || len(got.Stopped) != 0 {
+		t.Fatalf("failure not reported: %+v", got)
 	}
+	b.guestCall(http.MethodGet, "/tun/m/ccu-info", "", 403)
 
-	// 6. Resume works until TTL expiry.
-	resumeReq, _ := http.NewRequest(http.MethodPost, adminSrv.URL+"/resume", nil)
-	resumeReq.Header.Set("Authorization", "Bearer admin-secret")
-	rr, _ := http.DefaultClient.Do(resumeReq)
-	rr.Body.Close()
-
-	_, code = mint(false)
-	if code != http.StatusOK {
-		t.Fatalf("expected 200 after resume, got %d", code)
+	f.failStop = false
+	got := b.release()
+	slices.Sort(got.Stopped)
+	if !slices.Equal(got.Stopped, []string{"run-a", "run-b"}) || len(got.Failed) != 0 {
+		t.Fatalf("unexpected release: %+v", got)
 	}
+	if len(f.runtimes) != 1 || f.runtimes["host-gpu"] == "" {
+		t.Fatalf("wrong runtimes left: %v", f.runtimes)
+	}
+}
 
-	// 7. Advance past TTL -> guest gets 403.
-	now = exp.Add(time.Second)
-	_, code = mint(false)
-	if code != http.StatusForbidden {
-		t.Fatalf("expected 403 after TTL expiry, got %d", code)
+// A full or broken disk must not make the broker forget a runtime that costs money.
+func TestRuntimeIsTrackedWhenSavingFails(t *testing.T) {
+	f := newFakeColab(t)
+	dir := filepath.Join(t.TempDir(), "volume")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b := startBroker(t, f, func(c *Config) { c.PolicyPath = filepath.Join(dir, "policy.json") })
+	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=a", "", 200)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	b.guestCall(http.MethodPost, "/tun/m/assign?nbh=a", "xsrf", 200)
+	if !b.owns("run-a") {
+		t.Fatal("lost track of a running runtime")
+	}
+}
+
+// An allocation that is already running when the host runs `down` must be stopped.
+func TestReleaseWaitsForRunningAllocation(t *testing.T) {
+	f := newFakeColab(t)
+	b := startBroker(t, f, nil)
+	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=slow", "", 200)
+
+	f.mu.Lock() // holds the allocation inside Colab
+	allocated, released := make(chan struct{}), make(chan ReleaseResult)
+	go func() {
+		defer close(allocated)
+		req := httptest.NewRequest(http.MethodPost, "/tun/m/assign?nbh=slow", nil)
+		req.Header.Set("Authorization", "Bearer guest-secret")
+		req.Header.Set("X-Goog-Colab-Token", "xsrf")
+		ctx, cancel := context.WithCancel(req.Context())
+		cancel() // the guest has already hung up
+		b.GuestHandler().ServeHTTP(httptest.NewRecorder(), req.WithContext(ctx))
+	}()
+	for b.Status().RequestCount < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	go func() { released <- b.release() }()
+	for !b.Status().Paused {
+		time.Sleep(time.Millisecond)
+	}
+	f.mu.Unlock()
+	<-allocated
+	if got := <-released; !slices.Equal(got.Stopped, []string{"run-slow"}) {
+		t.Fatalf("running allocation was left behind: %+v", got)
 	}
 }
 

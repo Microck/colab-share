@@ -66,6 +66,7 @@ type App struct {
 	PublicIPURLs  []string
 	SkipPublicIP  bool
 	ExtraHosts    []string
+	ColabURL      string
 }
 
 func NewApp() *App {
@@ -301,11 +302,11 @@ HOST COMMANDS:
   status [name]           Show share health, endpoints, active SSH sessions, and broker stats
   invite [name]           Print or export invite token, ssh command, ssh config, or .pem key
   keys <ls|add|rm> [name] Manage authorized guest SSH keys live without restarting
-  pause [name]            Pause the auth broker immediately (blocks new Colab token mints)
-  resume [name]           Resume a paused auth broker
+  pause [name]            Block all Colab account calls from the guest
+  resume [name]           Allow Colab calls again
   ttl [name] <dur|0>      Update or clear a running share's auth expiry without restarting
   logs [name]             View sandbox, broker, or tailscale container logs
-  down [name]             Stop and remove containers (--purge also wipes workspace volume)
+  down [name]             Stop the share and its Colab runtimes (--purge also wipes its files)
 
 GUEST COMMANDS:
   connect <invite|name>   Auto-probe Tailscale and SSH routes, pin host key, and open SSH

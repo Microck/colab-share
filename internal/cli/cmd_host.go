@@ -342,7 +342,7 @@ FLAGS:
   --bind <ip>              Override host bind address
   --pubkey <key-or-path>   Authorize guest SSH public key or file (repeatable)
   --github <username>      Fetch and authorize SSH public keys from GitHub (repeatable)
-  --ttl <duration>         Auto-expire Colab token minting (e.g. 4h, 30m; 0 = unlimited)
+  --ttl <duration>         Block Colab calls after this long (e.g. 4h, 30m; 0 = unlimited)
   --memory <limit>         Sandbox memory limit (default: 512m)
   --cpus <limit>           Sandbox CPU limit (default: 1)
   --ts-authkey-file <path> Read Tailscale auth key for --transport tailscale-node from file
@@ -639,6 +639,7 @@ FLAGS:
 		Rebuild:     rebuild,
 		TSAuthKey:   tsAuthKey,
 		ExtraHosts:  a.ExtraHosts,
+		ColabURL:    a.ColabURL,
 		ProgressOut: buildStream,
 		OnTSAuthURL: func(authURL string) {
 			fmt.Fprintf(a.Stderr, "\nAuthorize isolated Tailscale node %q in your browser:\n  %s\n\nWaiting for Tailscale approval...\n", sh.TSHostname, authURL)
@@ -859,8 +860,8 @@ func (a *App) cmdStatus(ctx context.Context, opts GlobalOptions, args []string) 
 		} else if live.Broker.Expired {
 			authState = "EXPIRED"
 		}
-		fmt.Fprintf(a.Stdout, "  Auth broker     : %s (account: %s, mints: %d, upstream refreshes: %d)\n",
-			authState, nonEmpty(live.Broker.Email, "unknown"), live.Broker.MintCount, live.Broker.RefreshCount)
+		fmt.Fprintf(a.Stdout, "  Auth broker     : %s (account: %s, Colab requests: %d, token refreshes: %d)\n",
+			authState, nonEmpty(live.Broker.Email, "unknown"), live.Broker.RequestCount, live.Broker.RefreshCount)
 		if live.Broker.ExpiresAt != nil {
 			fmt.Fprintf(a.Stdout, "  TTL remaining   : %ds (expires %s)\n",
 				live.Broker.TTLRemainingSeconds, live.Broker.ExpiresAt.Local().Format(time.RFC3339))
@@ -1035,6 +1036,8 @@ func (a *App) cmdDown(ctx context.Context, opts GlobalOptions, args []string) er
 	fs := a.newFlagSet("down", `USAGE:
   colab-share down [name] [flags]
 
+Stops the Colab runtimes this share started, then removes its containers.
+
 FLAGS:
   --purge        Also delete persistent workspace volume (/home/colab) and share state
   -f, --force    Skip confirmation prompt for --purge
@@ -1075,8 +1078,25 @@ FLAGS:
 		return failErr("%v", err)
 	}
 
+	// The broker's credential file exists only while the share is up. Access is
+	// removed even if Colab can't be reached, and the error comes at the end.
+	stopped := []string{}
+	var releaseErr error
+	if _, err := os.Stat(store.ShareBrokerAuthPath(sh.Name)); err == nil {
+		released, err := container.NewBrokerClient(sh.AdminPort, sh.AdminSecret).Release(ctx)
+		switch {
+		case err != nil:
+			releaseErr = err
+		case len(released.Failed) > 0:
+			releaseErr = errors.New(strings.Join(released.Failed, "; "))
+		}
+		if released != nil {
+			stopped = released.Stopped
+		}
+	}
+
 	if err := rt.StopShare(ctx, sh, store, purge); err != nil {
-		return failErr("%v", err)
+		return errors.Join(failErr("%v", err), releaseErr)
 	}
 	if purge {
 		if err := store.DeleteShareDir(sh.Name); err != nil {
@@ -1084,12 +1104,19 @@ FLAGS:
 		}
 	}
 
+	if releaseErr != nil {
+		return failErr("share %q is closed, but some of its Colab runtimes may still be running: %v. Check them with 'colab sessions'", sh.Name, releaseErr)
+	}
 	if opts.JSON {
 		return a.writeJSON(map[string]any{
-			"share":   sh.Name,
-			"stopped": true,
-			"purged":  purge,
+			"share":            sh.Name,
+			"stopped":          true,
+			"stopped_runtimes": stopped,
+			"purged":           purge,
 		})
+	}
+	if len(stopped) > 0 {
+		fmt.Fprintf(a.Stdout, "Stopped Colab runtimes: %s\n", strings.Join(stopped, ", "))
 	}
 	if purge {
 		fmt.Fprintf(a.Stdout, "Stopped and purged share %q (containers, network, volumes, and state removed).\n", sh.Name)

@@ -44,7 +44,6 @@ fi
 if [ ! -f /home/colab/.bash_profile ]; then
   cat <<"EOF" > /home/colab/.bash_profile
 export PATH="/usr/local/bin:/usr/bin:/bin"
-export PYTHON_KEYRING_BACKEND="colab_share_keyring.BrokerKeyring"
 [ -f ~/.bashrc ] && . ~/.bashrc
 [ -r /etc/profile.d/colab-share-motd.sh ] && . /etc/profile.d/colab-share-motd.sh
 cd ~/work 2>/dev/null || true
@@ -54,7 +53,6 @@ fi
 if [ ! -f /home/colab/.bashrc ]; then
   cat <<"EOF" > /home/colab/.bashrc
 export PATH="/usr/local/bin:/usr/bin:/bin"
-export PYTHON_KEYRING_BACKEND="colab_share_keyring.BrokerKeyring"
 PS1='colab@sandbox:\w\$ '
 EOF
 fi

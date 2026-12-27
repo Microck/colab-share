@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,7 +39,7 @@ func TestEndToEndDockerSandboxAndBroker(t *testing.T) {
 	defer cancel()
 
 	const realRefreshSecret = "1//SUPER_SECRET_HOST_REFRESH_TOKEN_DO_NOT_LEAK"
-	var upstreamRefreshCount atomic.Int32
+	var upstreamRefreshCount, nextRuntime atomic.Int32
 
 	ln, err := net.Listen("tcp4", "0.0.0.0:0")
 	if err != nil {
@@ -68,19 +71,47 @@ func TestEndToEndDockerSandboxAndBroker(t *testing.T) {
 			"scope": "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/colaboratory",
 		})
 	})
+	// A Colab account with one runtime the host started elsewhere. It records what
+	// is running, so the test can check the result of each command.
+	var colabMu sync.Mutex
+	running := map[string]string{"host-gpu": "host-notebook"}
+	runtimes := func() string {
+		colabMu.Lock()
+		defer colabMu.Unlock()
+		return strings.Join(slices.Sorted(maps.Keys(running)), " ")
+	}
+	describe := func(endpoint string) string {
+		return fmt.Sprintf(`{"endpoint":%q,"accelerator":"T4","variant":1,"machineShape":0,"runtimeProxyInfo":{"url":"https://runtime.invalid","token":"proxy-%s","tokenExpiresInSeconds":3600}}`, endpoint, endpoint)
+	}
 	mux.HandleFunc("/tun/m/", func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ya29.e2e-access-") {
 			http.Error(w, "missing authorization", 401)
 			return
 		}
-		switch r.URL.Path {
-		case "/tun/m/ccu-info":
+		colabMu.Lock()
+		defer colabMu.Unlock()
+		path := strings.TrimPrefix(r.URL.Path, "/tun/m/")
+		endpoint, stopping := strings.CutPrefix(path, "unassign/")
+		switch {
+		case path == "ccu-info":
 			io.WriteString(w, `{"currentBalance":88.5,"consumptionRateHourly":1.5,"assignmentsCount":2}`)
-		case "/tun/m/assignments":
-			io.WriteString(w, `{"assignments":[
-				{"endpoint":"host-a","accelerator":"T4","variant":1,"machineShape":0,"runtimeProxyInfo":{"url":"https://a.invalid","token":"a","tokenExpiresInSeconds":3600}},
-				{"endpoint":"host-b","accelerator":"L4","variant":1,"machineShape":0,"runtimeProxyInfo":{"url":"https://b.invalid","token":"b","tokenExpiresInSeconds":3600}}
-			]}`)
+		case path == "assignments":
+			var list []string
+			for _, name := range slices.Sorted(maps.Keys(running)) {
+				list = append(list, describe(name))
+			}
+			fmt.Fprintf(w, `{"assignments":[%s]}`, strings.Join(list, ","))
+		case path == "assign" && r.Method == http.MethodGet:
+			fmt.Fprintf(w, `{"acc":"T4","nbh":%q,"token":"start-xsrf","variant":"GPU"}`, r.URL.Query().Get("nbh"))
+		case path == "assign" && r.Header.Get("X-Goog-Colab-Token") == "start-xsrf":
+			name := fmt.Sprintf("guest-%d", nextRuntime.Add(1))
+			running[name] = r.URL.Query().Get("nbh")
+			io.WriteString(w, ")]}'\n"+describe(name))
+		case stopping && r.Method == http.MethodGet:
+			io.WriteString(w, `{"token":"stop-xsrf"}`)
+		case stopping && r.Header.Get("X-Goog-Colab-Token") == "stop-xsrf":
+			delete(running, endpoint)
+			io.WriteString(w, `{}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -111,6 +142,7 @@ func TestEndToEndDockerSandboxAndBroker(t *testing.T) {
 			},
 			SkipPublicIP: true,
 			ExtraHosts:   []string{"host.docker.internal:host-gateway"},
+			ColabURL:     fmt.Sprintf("http://host.docker.internal:%d", oauthPort),
 		}
 		all := append([]string{"--state-dir", hostStateDir}, args...)
 		return app.Run(ctx, all), out.String(), errBuf.String()
@@ -211,13 +243,6 @@ func TestEndToEndDockerSandboxAndBroker(t *testing.T) {
 		}
 	}
 
-	// Verify the real host refresh_token is nowhere in env or sandbox files.
-	code, out, stderr = runGuest("connect", shareName, "--", "sh", "-c",
-		fmt.Sprintf("(env; cat /run/colab-share/broker.json; ls -la /etc/colab-share/auth) | grep -q %q && echo LEAKED || echo CLEAN", realRefreshSecret))
-	if code != 0 || !strings.Contains(out, "CLEAN") {
-		t.Fatalf("refresh token leak check failed: code=%d out=%q stderr=%q", code, out, stderr)
-	}
-
 	// Verify SSH TCP port forwarding is blocked (AllowTcpForwarding no).
 	guestIDPath := filepath.Join(guestStateDir, "connections", shareName, "id_ed25519")
 	guestKHPath := filepath.Join(guestStateDir, "connections", shareName, "known_hosts")
@@ -234,35 +259,63 @@ func TestEndToEndDockerSandboxAndBroker(t *testing.T) {
 		t.Fatalf("expected sshd to deny forwarding: %v, %s", err, msg)
 	}
 
-	// 4. Verify REAL google-colab-cli (colab_cli.auth.get_credentials) inside the
-	// sandbox authenticates cleanly through BrokerKeyring -> broker -> loopback OAuth!
-	pyCheck := `import json
-from google.auth.transport.requests import Request
-from colab_cli.auth import get_credentials
-session = get_credentials()
-creds = session.credentials
-creds.refresh(Request())
-print(json.dumps({
-    "valid": creds.valid,
-    "token": creds.token,
-    "token_uri": creds.token_uri,
-    "has_real_refresh": "SUPER_SECRET_HOST" in (creds.refresh_token or ""),
-}))`
-	code, out, stderr = runGuest("connect", shareName, "--", "python3", "-c", pyCheck)
-	if code != 0 {
-		t.Fatalf("real colab_cli get_credentials failed (code=%d):\nstdout: %s\nstderr: %s", code, out, stderr)
+	// 4. Google's own CLI works through the broker, both as `colab` and as the
+	// second copy that `colab ssh` starts.
+	for _, colab := range [][]string{{"colab"}, {"python3", "-m", "colab_cli.cli"}} {
+		args := append([]string{"connect", shareName, "--"}, append(colab, "usage")...)
+		if code, out, stderr = runGuest(args...); code != 0 || !strings.Contains(out, "88.50 compute units") {
+			t.Fatalf("%v usage: code=%d out=%q stderr=%q", colab, code, out, stderr)
+		}
 	}
-	var credOut struct {
-		Valid          bool   `json:"valid"`
-		Token          string `json:"token"`
-		TokenURI       string `json:"token_uri"`
-		HasRealRefresh bool   `json:"has_real_refresh"`
+
+	// Look for the host's login everywhere the guest can read, then try to get it
+	// from the broker with the guest's own secret.
+	stealToken := `import glob, json, os, sys
+import requests
+import colab_cli.cli
+from colab_cli.commands.automation import get_credentials
+
+leaks = []
+paths = glob.glob("/proc/[0-9]*/environ") + ["/run/colab-share/broker.json"]
+for root in ("/home/colab", "/tmp", "/run", "/etc/colab-share", "/var"):
+    for folder, _, names in os.walk(root):
+        paths += [os.path.join(folder, name) for name in names]
+for path in paths:
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        continue
+    if b"ya29." in data or b"SUPER_SECRET_HOST" in data:
+        leaks.append(path)
+
+config = json.load(open("/run/colab-share/broker.json"))
+headers = {"Authorization": "Bearer " + config["broker_token"]}
+for method, path in [
+    ("POST", "/token"), ("GET", "/tun/m/ccu-info"), ("GET", "/tun/m/assignments"),
+    ("GET", "/v1beta/runtimes"), ("GET", "/tun/m/unassign/host-gpu"),
+    ("POST", "/tun/m/unassign/host-gpu"), ("GET", "/tun/m/credentials-propagation/host-gpu"),
+]:
+    reply = requests.request(method, config["broker_url"] + path, headers=headers, timeout=10)
+    seen = str(reply.headers) + reply.text
+    if "ya29." in seen or "SUPER_SECRET_HOST" in seen or "host-gpu" in seen:
+        leaks.append(path)
+    print(path, reply.status_code)
+
+# drivemount makes this request itself. It must get a plain refusal to report.
+drive = get_credentials().get(config["broker_url"] + "/tun/m/credentials-propagation/guest")
+print("drive", drive.status_code)
+print("LEAKS", leaks)
+`
+	code, out, stderr = runGuestInput(stealToken, "connect", shareName, "--", "python3", "-")
+	for _, want := range []string{"/token 403", "/tun/m/ccu-info 200", "/tun/m/assignments 200", "/v1beta/runtimes 403", "/tun/m/unassign/host-gpu 403", "/tun/m/credentials-propagation/host-gpu 403", "drive 403", "LEAKS []"} {
+		if code != 0 || !strings.Contains(out, want+"\n") {
+			t.Fatalf("token search: want %q, code=%d out=%s stderr=%s", want, code, out, stderr)
+		}
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &credOut); err != nil {
-		t.Fatalf("parse colab_cli cred output: %v (raw=%q)", err, out)
-	}
-	if !credOut.Valid || !strings.HasPrefix(credOut.Token, "ya29.e2e-access-") || credOut.TokenURI != "http://broker:8787/token" || credOut.HasRealRefresh {
-		t.Fatalf("unexpected colab_cli credentials: %+v", credOut)
+	code, _, stderr = runGuest("connect", shareName, "--", "colab", "whoami")
+	if code != 1 || !strings.Contains(stderr, "The host keeps the Google token") || strings.Contains(stderr, "Traceback") {
+		t.Fatalf("whoami: code=%d stderr=%q", code, stderr)
 	}
 
 	// Verify real 'colab --help' and 'colab logout' (must not break host auth).
@@ -275,36 +328,44 @@ print(json.dumps({
 		t.Fatalf("colab logout failed: code=%d stderr=%q", code, stderr)
 	}
 
-	// 5. Verify host status telemetry shows real broker mints.
+	// 5. Verify host status counts two usage calls and four requests from the search.
 	code, stOut, stderr := runHost("status", shareName, "--json")
 	if code != 0 {
 		t.Fatalf("host status failed: code=%d stderr=%s", code, stderr)
 	}
-	if !strings.Contains(stOut, "\"mint_count\": 2") {
-		t.Fatalf("expected mint_count 2 in status json, got:\n%s", stOut)
+	if !strings.Contains(stOut, "\"request_count\": 6") {
+		t.Fatalf("expected request_count 6 in status json, got:\n%s", stOut)
 	}
 
-	// Exercise the installed CLI command handlers with independent state files.
-	// Each job should see the other assignment as unnamed on this account.
-	sessionCheck := fmt.Sprintf(`import sys
-from colab_cli.common import state
-from colab_cli.commands.session import sessions_command
-from colab_cli.commands.usage import usage
-from colab_cli.state import SessionState
-job = sys.argv[1]
-state.config_path = "/home/colab/work/" + job + ".json"
-state.client.colab_domain = "http://host.docker.internal:%d"
-state.store.add(SessionState(name=job, token="initial", url="https://example.invalid", endpoint="host-"+job))
-usage()
-sessions_command()
-assert list(state.store.list()) == [job]
-`, oauthPort)
+	// Two jobs with separate state files share the account. Each sees the other's
+	// runtime as [?]. Neither sees the host's.
+	jobCommand := func(job string, args ...string) (int, string, string) {
+		return runGuest(append([]string{"--no-input", "connect", shareName, "--", "colab", "--config", "/home/colab/work/" + job + ".json"}, args...)...)
+	}
 	for _, job := range []string{"a", "b"} {
-		code, out, stderr = runGuestInput(sessionCheck, "--no-input", "connect", shareName, "--", "python3", "-", job)
-		if code != 0 || !strings.Contains(out, "88.50 compute units") || !strings.Contains(out, "["+job+"] host-"+job) || !strings.Contains(out, "[?] host-") {
-			t.Fatalf("session %s: %d %q %s", job, code, out, stderr)
+		if code, out, stderr = jobCommand(job, "new", "-s", job, "--gpu", "T4"); code != 0 || !strings.Contains(out, "Session READY") {
+			t.Fatalf("start %s: %d %q %s", job, code, out, stderr)
 		}
 	}
+	if got := runtimes(); got != "guest-1 guest-2 host-gpu" {
+		t.Fatalf("unexpected runtimes: %s", got)
+	}
+	for i, job := range []string{"a", "b"} {
+		code, out, stderr = jobCommand(job, "sessions")
+		if code != 0 || !strings.Contains(out, fmt.Sprintf("[%s] guest-%d", job, i+1)) || !strings.Contains(out, fmt.Sprintf("[?] guest-%d", 2-i)) || strings.Contains(out, "host-gpu") {
+			t.Fatalf("sessions %s: %d %q %s", job, code, out, stderr)
+		}
+	}
+	if code, out, stderr = jobCommand("a", "stop", "-s", "a"); code != 0 {
+		t.Fatalf("stop: %d %q %s", code, out, stderr)
+	}
+	if code, _, _ = jobCommand("b", "stop", "-s", "host-gpu"); code == 0 {
+		t.Fatal("guest stopped the host's runtime")
+	}
+	if got := runtimes(); got != "guest-2 host-gpu" {
+		t.Fatalf("unexpected runtimes after stop: %s", got)
+	}
+
 	code, out, stderr = runGuestInput("a b'c\n", "connect", shareName, "--", "sh", "-c", "cat; exit 42")
 	if code != 42 || out != "a b'c\n" {
 		t.Fatalf("SSH stdin/exit: %d %q %s", code, out, stderr)
@@ -334,8 +395,8 @@ assert list(state.store.list()) == [job]
 	if code != 0 {
 		t.Fatalf("host resume failed: code=%d stderr=%s", code, stderr)
 	}
-	code, out, stderr = runGuest("connect", shareName, "--", "python3", "-c", pyCheck)
-	if code != 0 || !strings.Contains(out, "ya29.e2e-access-") {
+	code, out, stderr = runGuest("connect", shareName, "--", "colab", "usage")
+	if code != 0 || !strings.Contains(out, "88.50 compute units") {
 		t.Fatalf("expected guest colab call to succeed after resume: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 
@@ -345,7 +406,7 @@ assert list(state.store.list()) == [job]
 		t.Fatalf("host ttl 1s failed: code=%d stderr=%s", code, stderr)
 	}
 	time.Sleep(1500 * time.Millisecond)
-	code, out, stderr = runGuest("connect", shareName, "--", "python3", "-c", pyCheck)
+	code, out, stderr = runGuest("connect", shareName, "--", "colab", "usage")
 	if code == 0 || !strings.Contains(stderr, "TTL has expired") {
 		t.Fatalf("expected TTL expiry denial, got code=%d out=%q stderr=%q", code, out, stderr)
 	}
@@ -353,8 +414,8 @@ assert list(state.store.list()) == [job]
 	if code != 0 {
 		t.Fatalf("host ttl 0 failed: code=%d stderr=%s", code, stderr)
 	}
-	code, out, stderr = runGuest("connect", shareName, "--", "python3", "-c", pyCheck)
-	if code != 0 || !strings.Contains(out, "ya29.e2e-access-") {
+	code, out, stderr = runGuest("connect", shareName, "--", "colab", "usage")
+	if code != 0 || !strings.Contains(out, "88.50 compute units") {
 		t.Fatalf("expected guest colab call to recover after clearing TTL: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 
@@ -441,9 +502,13 @@ assert list(state.store.list()) == [job]
 		t.Fatalf("bad download: %v %q", err, got)
 	}
 
-	// A regular down must remove the broker credential but keep the job files.
-	if code, _, stderr := runHost("down", shareName); code != 0 {
-		t.Fatal(stderr)
+	// A regular down stops the share's runtime and removes the broker credential.
+	// It keeps the job files and the runtime the host started.
+	if code, out, stderr := runHost("down", shareName); code != 0 || !strings.Contains(out, "Stopped Colab runtimes: guest-2\n") {
+		t.Fatalf("down: %d %q %s", code, out, stderr)
+	}
+	if got := runtimes(); got != "host-gpu" {
+		t.Fatalf("unexpected runtimes after down: %s", got)
 	}
 	if _, err := os.Stat(store.ShareBrokerAuthPath(shareName)); !os.IsNotExist(err) {
 		t.Fatal("broker auth remains after down")
@@ -458,6 +523,18 @@ assert list(state.store.list()) == [job]
 	}
 	if code, _, _ := runHost("down", shareName, "--purge", "--no-input"); code != 2 {
 		t.Fatal("noninteractive purge requires force")
+	}
+
+	// If Colab can't be reached, down still closes the share and reports the runtime.
+	if code, out, stderr = runGuest("connect", shareName, "--", "colab", "new", "-s", "last"); code != 0 {
+		t.Fatalf("start last runtime: %d %q %s", code, out, stderr)
+	}
+	oauthSrv.Close()
+	if code, _, stderr = runHost("down", shareName); code == 0 || !strings.Contains(stderr, "may still be running: guest-3") {
+		t.Fatalf("unreachable Colab was not reported: %d %s", code, stderr)
+	}
+	if _, err := os.Stat(store.ShareBrokerAuthPath(shareName)); !os.IsNotExist(err) {
+		t.Fatal("share stayed open because Colab was unreachable")
 	}
 
 	// 10. Clean teardown with --purge --force.

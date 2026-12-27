@@ -29,20 +29,40 @@ func NewBrokerClient(adminPort int, adminSecret string) *BrokerClient {
 }
 
 func (c *BrokerClient) Status(ctx context.Context) (*broker.Status, error) {
-	return c.do(ctx, http.MethodGet, "/status", nil)
+	return c.status(ctx, http.MethodGet, "/status", nil)
 }
 
 func (c *BrokerClient) Pause(ctx context.Context) (*broker.Status, error) {
-	return c.do(ctx, http.MethodPost, "/pause", nil)
+	return c.status(ctx, http.MethodPost, "/pause", nil)
 }
 
 func (c *BrokerClient) Resume(ctx context.Context) (*broker.Status, error) {
-	return c.do(ctx, http.MethodPost, "/resume", nil)
+	return c.status(ctx, http.MethodPost, "/resume", nil)
 }
 
 func (c *BrokerClient) SetTTL(ctx context.Context, ttlSeconds int64) (*broker.Status, error) {
 	body, _ := json.Marshal(map[string]int64{"ttl_seconds": ttlSeconds})
-	return c.do(ctx, http.MethodPost, "/ttl", body)
+	return c.status(ctx, http.MethodPost, "/ttl", body)
+}
+
+// Release blocks the guest and stops the share's Colab runtimes. It can wait for
+// one allocation to finish and then up to the broker's own limit to stop them.
+func (c *BrokerClient) Release(ctx context.Context) (*broker.ReleaseResult, error) {
+	slow := *c
+	slow.HTTP = &http.Client{Timeout: 6 * time.Minute}
+	var result broker.ReleaseResult
+	if err := slow.do(ctx, http.MethodPost, "/release", nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (c *BrokerClient) status(ctx context.Context, method, path string, body []byte) (*broker.Status, error) {
+	var st broker.Status
+	if err := c.do(ctx, method, path, body, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
 }
 
 func (c *BrokerClient) WaitReady(ctx context.Context, timeout time.Duration) error {
@@ -63,14 +83,14 @@ func (c *BrokerClient) WaitReady(ctx context.Context, timeout time.Duration) err
 	return fmt.Errorf("broker admin endpoint did not become ready: %w", lastErr)
 }
 
-func (c *BrokerClient) do(ctx context.Context, method, path string, body []byte) (*broker.Status, error) {
+func (c *BrokerClient) do(ctx context.Context, method, path string, body []byte, out any) error {
 	var rdr io.Reader
 	if body != nil {
 		rdr = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, rdr)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Secret)
 	if body != nil {
@@ -78,20 +98,19 @@ func (c *BrokerClient) do(ctx context.Context, method, path string, body []byte)
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("broker admin %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("broker admin %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	var st broker.Status
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return nil, fmt.Errorf("parse broker status: %w", err)
+	if err := json.Unmarshal(raw, out); err != nil {
+		return fmt.Errorf("parse broker response: %w", err)
 	}
-	return &st, nil
+	return nil
 }

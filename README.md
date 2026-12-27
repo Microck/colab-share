@@ -8,9 +8,9 @@
 
 ---
 
-`colab-share` runs a small Linux container on your machine. your guest can copy a script over, run it on Colab and pick up the results later. they can use plain SSH. the Google refresh token stays with a separate broker on the host.
+`colab-share` runs a small Linux container on your machine. your guest can copy a script over, run it on Colab and pick up the results later. they can use plain SSH. your Google login never enters the container. a separate broker on the host makes the Colab calls for them.
 
-**use a dedicated account.** the guest gets a usable Google access token with the permissions you grant, including Cloud access. they can spend compute units, affect other runtimes and reach services on your network. read [how access works](docs/architecture.md) and [Colab's usage rules](https://research.google.com/colaboratory/faq.html) before sharing.
+**only share with people you trust.** your guest can't get a Google token or see the runtimes you started yourself. they can still spend your compute units and reach services on your network. read [how access works](docs/architecture.md) and [Colab's usage rules](https://research.google.com/colaboratory/faq.html) before sharing.
 
 ## install
 
@@ -22,7 +22,7 @@ go install github.com/Microck/colab-share/cmd/colab-share@latest
 
 ## on the host
 
-if you already use `colab --auth adc`, import your application default credentials. the grant needs the `colaboratory` scope. check which permissions the guest will get before starting a share.
+if you already use `colab --auth adc`, import your application default credentials. the grant needs the `colaboratory` scope. the guest can only use it to check the balance and to list, start and stop runtimes from their share.
 
 ```sh
 colab-share doctor
@@ -87,13 +87,13 @@ scp colab-share-alex:work/results.csv .
 
 `work/` lives in the SSH container. use `colab download` there to bring results back from the runtime before you stop it. for long jobs, use `tmux` in the container and reconnect with `tmux attach`.
 
-for independent jobs, use a separate `--config` path on every Colab command for that job. an assignment displayed as `[?]` can belong to someone else.
+for independent jobs, use a separate `--config` path on every Colab command for that job. an assignment displayed as `[?]` belongs to another job in the same share.
 
 ```sh
 colab --config ~/work/experiment.json sessions
 ```
 
-when the results are on your machine, release the runtime.
+when the results are on your machine, release the runtime. `colab whoami` and `colab drivemount` don't work here because they need the host's Google login.
 
 ```sh
 colab-share connect alex -- colab stop -s alex-train
@@ -104,15 +104,15 @@ colab-share connect alex -- colab stop -s alex-train
 | command | what it does |
 | --- | --- |
 | `colab-share status alex` | shows SSH sessions, broker activity and expiry |
-| `colab-share pause alex` | blocks new token requests |
-| `colab-share resume alex` | allows requests again if the share hasn't expired |
+| `colab-share pause alex` | blocks Colab account calls, including new runtimes |
+| `colab-share resume alex` | allows them again if the share hasn't expired |
 | `colab-share ttl alex 30m` | sets a new deadline 30 minutes from now |
 | `colab-share invite alex --rotate-key` | replaces the invite key for new logins |
 | `colab-share keys ls alex` | lists keys you can remove with `keys rm alex FINGERPRINT` |
-| `colab-share down alex` | closes SSH and removes the containers, keeping the home directory |
+| `colab-share down alex` | stops the share's Colab runtimes and removes the containers, keeping the home directory |
 | `colab-share down alex --purge` | also deletes the share's files and keys |
 
-**the timer only stops new tokens.** existing tokens can still work until Google expires them. stopping a share leaves Colab runtimes running. stop the runtime first and purge the home directory before switching guests.
+**pausing doesn't stop a running job.** neither does the timer. they block account calls, but a guest can keep using a runtime that's already open until its own access runs out. use `down` to stop everything. if it can't reach Colab, it still closes the share and names the runtimes you need to check. purge the home directory before switching guests.
 
 ## development
 
