@@ -16,7 +16,9 @@ const messages = {
   crashed: ["The page stopped working", "Reload it. Your terminal is still running."],
 };
 
+let late;
 function show(name) {
+  clearTimeout(late);
   const box = $("message");
   box.hidden = !name;
   if (!name) return;
@@ -168,6 +170,9 @@ async function run() {
     connection?.close();
     connection = shell = null;
     setReady(false);
+    // On a dead network the checks below can hang, so don't wait for them. Most
+    // reconnects are quicker than this and need no message.
+    if ($("message").hidden) late = setTimeout(() => show("reconnecting"), 1500);
     if (!(await checkShare())) return show("closed");
     if (failures > 0) show("reconnecting");
     await sleep(Math.min(500 * 2 ** failures, 10000));
