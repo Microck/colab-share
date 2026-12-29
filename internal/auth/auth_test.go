@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -174,7 +175,11 @@ func TestFindsInstalledColabCLI(t *testing.T) {
 		}
 	}
 	config := filepath.Join(packages, "oauth_config.json")
-	command := filepath.Join(root, "tool", "bin", "colab")
+	name := "colab"
+	if runtime.GOOS == "windows" {
+		name = "colab.exe"
+	}
+	command := filepath.Join(root, "tool", "bin", name)
 	for path, text := range map[string]string{
 		config:  `{"installed":{"client_id":"cid","client_secret":"csec"}}`,
 		command: "#!/bin/sh\n",
@@ -184,7 +189,10 @@ func TestFindsInstalledColabCLI(t *testing.T) {
 		}
 	}
 	// uv and pipx link the command from a shared directory.
-	if err := os.Symlink(command, filepath.Join(bin, "colab")); err != nil {
+	if err := os.Symlink(command, filepath.Join(bin, name)); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks are not allowed here: %v", err)
+		}
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)

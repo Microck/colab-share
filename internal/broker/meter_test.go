@@ -112,9 +112,19 @@ func TestLimitStopsTheShare(t *testing.T) {
 	if wait := b.enforceOnce(t.Context()); wait.Round(time.Second) != 30*time.Second {
 		t.Fatalf("next check should be when the units run out, got %v", wait)
 	}
-	f.meterDown = false
+	b = startBroker(t, f, config) // units counted during the outage must be saved
+	if used := b.Status().UnitsUsed; math.Abs(used-2.95) > 1e-6 {
+		t.Fatalf("restart lost usage: %v", used)
+	}
 	now = now.Add(2 * time.Minute)
 	b.enforceOnce(t.Context())
+	used := b.Status().UnitsUsed
+	now = now.Add(5 * time.Minute)
+	b.enforceOnce(t.Context())
+	if after := b.Status().UnitsUsed; after != used {
+		t.Fatalf("charged %v after everything stopped", after-used)
+	}
+	f.meterDown = false
 	if len(f.runtimes) != 1 || f.runtimes["host-gpu"] == "" {
 		t.Fatalf("wrong runtimes left: %v", f.runtimes)
 	}
@@ -124,7 +134,8 @@ func TestLimitStopsTheShare(t *testing.T) {
 	}
 	usage(0, 0, 0)
 
-	b.setLimit("10")
+	b.setLimit("1000") // more than the host has, which the guest must not learn
+	usage(1000-used, 0, 0)
 	b.guestCall(http.MethodPost, "/tun/m/assign?nbh=b", "xsrf", 200)
 
 	b.setLimit("0") // a removed limit must not come back after a restart

@@ -111,16 +111,28 @@ func connect(url, token string) (any, error) {
 	}
 	client := ssh.NewClient(sshConn, channels, requests)
 	go keepAlive(client)
+	// Go keeps each callback, and all it refers to, until it is released.
+	var callbacks []js.Func
+	expose := func(fn js.Func) js.Func {
+		callbacks = append(callbacks, fn)
+		return fn
+	}
 	return map[string]any{
-		"shell":    async(func(args []js.Value) (any, error) { return shell(client, args[0].Int(), args[1].Int(), args[2]) }),
-		"upload":   async(func(args []js.Value) (any, error) { return nil, upload(client, args[0].String(), args[1]) }),
-		"list":     async(func(args []js.Value) (any, error) { return list(client, args[0].String()) }),
-		"download": async(func(args []js.Value) (any, error) { return nil, download(client, args[0].String(), args[1]) }),
-		"wait":     async(func([]js.Value) (any, error) { return nil, client.Wait() }),
-		"close": js.FuncOf(func(js.Value, []js.Value) any {
+		"shell": expose(async(func(args []js.Value) (any, error) {
+			return shell(client, args[0].Int(), args[1].Int(), args[2], expose)
+		})),
+		"upload":   expose(async(func(args []js.Value) (any, error) { return nil, upload(client, args[0].String(), args[1]) })),
+		"list":     expose(async(func(args []js.Value) (any, error) { return list(client, args[0].String()) })),
+		"download": expose(async(func(args []js.Value) (any, error) { return nil, download(client, args[0].String(), args[1]) })),
+		"wait":     expose(async(func([]js.Value) (any, error) { return nil, client.Wait() })),
+		// The page must not use the connection or its shell after this.
+		"close": expose(js.FuncOf(func(js.Value, []js.Value) any {
 			go client.Close()
+			for _, callback := range callbacks {
+				callback.Release()
+			}
 			return nil
-		}),
+		})),
 	}, nil
 }
 
@@ -140,7 +152,7 @@ func keepAlive(client *ssh.Client) {
 
 // shell attaches to the page's tmux session. It calls onData with each chunk and
 // waits for the returned promise, so a fast program can't flood the browser.
-func shell(client *ssh.Client, cols, rows int, onData js.Value) (any, error) {
+func shell(client *ssh.Client, cols, rows int, onData js.Value, expose func(js.Func) js.Func) (any, error) {
 	session, err := client.NewSession()
 	if err != nil {
 		return nil, err
@@ -180,18 +192,18 @@ func shell(client *ssh.Client, cols, rows int, onData js.Value) (any, error) {
 		_ = client.Close() // the shell ended, so let the page open a new one
 	}()
 	return map[string]any{
-		"write": js.FuncOf(func(_ js.Value, args []js.Value) any {
+		"write": expose(js.FuncOf(func(_ js.Value, args []js.Value) any {
 			select {
 			case input <- args[0].String():
 			default: // the connection is stuck, so drop typing instead of the page
 			}
 			return nil
-		}),
-		"resize": js.FuncOf(func(_ js.Value, args []js.Value) any {
+		})),
+		"resize": expose(js.FuncOf(func(_ js.Value, args []js.Value) any {
 			cols, rows := args[0].Int(), args[1].Int()
 			go session.WindowChange(rows, cols)
 			return nil
-		}),
+		})),
 	}, nil
 }
 

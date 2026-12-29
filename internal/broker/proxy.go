@@ -429,6 +429,13 @@ func (s *Server) releaseRuntimes(ctx context.Context) ReleaseResult {
 		s.disown(endpoint)
 		result.Stopped = append(result.Stopped, endpoint)
 	}
+	if len(result.Failed) == 0 {
+		// Nothing is left to pay for, even if the next reading fails.
+		s.record(func(p *accessPolicy) {
+			p.charge(s.nowFn().UTC(), p.Rate, p.Balance)
+			p.Rate, p.ShareRunning = 0, nil
+		})
+	}
 	return result
 }
 

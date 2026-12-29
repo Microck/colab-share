@@ -175,14 +175,15 @@ func (s *Server) enforceOnce(ctx context.Context) time.Duration {
 			log.Printf("could not read compute-unit usage: %v", err)
 		}
 	}
-	s.mu.Lock()
 	now := s.nowFn().UTC()
 	// Keep charging at the last known rate if Colab can't be reached. A long gap
 	// means this machine slept, so leave it for the next reading of the balance.
-	if now.Sub(s.MeteredAt) <= longGap {
-		s.charge(now, s.Rate, s.Balance)
-	}
+	s.mu.Lock()
+	missed := s.Rate > 0 && s.MeteredAt.Before(now) && now.Sub(s.MeteredAt) <= longGap
 	s.mu.Unlock()
+	if missed {
+		s.record(func(p *accessPolicy) { p.charge(now, p.Rate, p.Balance) })
+	}
 
 	if s.over() && s.hasRuntimes() {
 		// Wait for calls in progress. Later ones are refused by the same checks.
@@ -200,8 +201,6 @@ func (s *Server) enforceOnce(ctx context.Context) time.Duration {
 		}
 		if len(result.Failed) > 0 {
 			log.Printf("share is over, but could not stop %s", strings.Join(result.Failed, "; "))
-		} else if len(result.Stopped) > 0 {
-			return time.Second // take the final reading
 		}
 		return meterInterval
 	}
@@ -264,7 +263,7 @@ func (s *Server) usage() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return map[string]any{
-		"currentBalance":        math.Min(s.spending.left(), s.Balance),
+		"currentBalance":        s.spending.left(),
 		"consumptionRateHourly": s.Rate,
 		"assignmentsCount":      len(s.ShareRunning),
 	}

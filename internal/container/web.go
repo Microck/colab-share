@@ -135,6 +135,9 @@ func lastLines(text string, n int) string {
 // It asks Cloudflare's own name servers first. A new name can take minutes to
 // appear, and an early "no such name" would stay in this machine's DNS cache.
 func WaitWebLink(ctx context.Context, sh *state.Share, timeout time.Duration) error {
+	if len(sh.Endpoints) == 0 {
+		return errors.New("the share has no link yet")
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	host := sh.Endpoints[0].Host

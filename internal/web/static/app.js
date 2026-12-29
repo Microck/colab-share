@@ -49,16 +49,24 @@ const fit = new FitAddon();
 term.loadAddon(fit);
 term.open($("terminal"));
 fit.fit();
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (error) {
+    console.warn(error);
+    note("The browser blocked copying. Select with Shift held, then use its own Copy menu.");
+    return false;
+  }
+  note("copied");
+  return true;
+}
 // tmux sends selected text this way, encoded as base64 UTF-8. Reading the
 // clipboard is part of the same sequence, and the page never answers that.
 term.parser.registerOscHandler(52, (data) => {
   const text = data.slice(data.indexOf(";") + 1);
   if (text === "?") return true;
   const bytes = Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
-  navigator.clipboard?.writeText(new TextDecoder().decode(bytes)).then(
-    () => note("copied"),
-    () => note("The browser blocked copying. Hold Shift while you select, then press Ctrl+C."),
-  );
+  copy(new TextDecoder().decode(bytes));
   return true;
 });
 // Ctrl+C copies a Shift selection and Ctrl+V pastes, as in other apps.
@@ -68,8 +76,7 @@ term.attachCustomKeyEventHandler((event) => {
   if (event.key === "c" && term.hasSelection()) {
     if (event.type === "keydown") {
       event.preventDefault();
-      navigator.clipboard.writeText(term.getSelection());
-      term.clearSelection();
+      copy(term.getSelection()).then((copied) => copied && term.clearSelection());
     }
     return false;
   }

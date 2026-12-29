@@ -643,7 +643,10 @@ func (a *App) cmdWebProxy(ctx context.Context, args []string) error {
 	done := make(chan error, 2)
 	go func() { _, err := io.Copy(conn, a.Stdin); done <- err }()
 	go func() { _, err := io.Copy(a.Stdout, conn); done <- err }()
-	<-done
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 	return nil
 }
 
