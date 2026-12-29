@@ -69,9 +69,9 @@ func (r *Runtime) startWeb(ctx context.Context, opts StartOptions) error {
 			sh.Endpoints = webEndpoints(host)
 			return nil
 		}
-		// Retrying makes this last longer, so stop instead.
+		// This can last more than 20 minutes, so stop instead of retrying.
 		if strings.Contains(r.tunnelLogs(ctx, sh), "failed with status 429") {
-			return errors.New("Cloudflare is limiting new links from your network; wait 15 minutes and try again, or share over SSH without --web")
+			return errors.New("Cloudflare is limiting new links from your network; try again in an hour or so, or share over SSH without --web")
 		}
 		select {
 		case <-ctx.Done():
