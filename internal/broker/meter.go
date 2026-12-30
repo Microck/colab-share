@@ -54,8 +54,8 @@ type spending struct {
 	OthersMoved   bool      `json:"others_moved,omitempty"` // who changed last
 	ShareMovedAt  time.Time `json:"share_moved_at,omitzero"`
 
-	// UnpricedSince is when the share gained a runtime, until a reading succeeds.
-	// Before that, a rate of zero means unknown.
+	// UnpricedSince is when the share gained a runtime whose cost hasn't shown up
+	// in the account's rate yet. Until it does, a rate of zero means unknown.
 	UnpricedSince time.Time `json:"unpriced_since,omitzero"`
 }
 
@@ -99,10 +99,13 @@ func (m *spending) observe(now time.Time, share, others []string, accountRate, b
 		if !m.OthersMoved && !m.MeteredAt.IsZero() {
 			othersRate = math.Min(m.Others, accountRate)
 		}
-	case len(others) == 0, shareMoved && othersMoved:
-		// If both changed between readings, count everything against the share,
-		// so a limit stops early instead of late.
+	case len(others) == 0:
 		rate, othersRate = accountRate, 0
+	case othersMoved && (shareMoved || !m.UnpricedSince.IsZero()):
+		// The change in rate could belong to either side. Count everything
+		// against the share, so a limit stops early instead of late.
+		rate, othersRate = accountRate, 0
+		m.OthersMoved = false
 	case m.OthersMoved:
 		rate = math.Min(m.Rate, accountRate)
 		othersRate = accountRate - rate
@@ -114,10 +117,12 @@ func (m *spending) observe(now time.Time, share, others []string, accountRate, b
 		// The share's runtimes look free, so an earlier reading was misleading.
 		rate, othersRate = accountRate, 0
 	}
+	if rate > m.Rate || len(share) == 0 || now.Sub(m.UnpricedSince) >= rateDelay {
+		m.UnpricedSince = time.Time{} // the cost showed up, or the runtime is free
+	}
 	m.charge(now, rate, balance)
 	m.Rate, m.Others, m.Balance = rate, othersRate, balance
 	m.ShareRunning, m.OthersRunning = share, others
-	m.UnpricedSince = time.Time{}
 }
 
 // readMeter asks Colab what is running and what it costs. The caller holds

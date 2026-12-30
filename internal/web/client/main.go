@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"path"
 	"strings"
 	"syscall/js"
@@ -111,6 +112,7 @@ func connect(url, token string) (any, error) {
 	}
 	client := ssh.NewClient(sshConn, channels, requests)
 	go keepAlive(client)
+	go removeAbandoned(client)
 	// Go keeps each callback, and all it refers to, until it is released.
 	var callbacks []js.Func
 	expose := func(fn js.Func) js.Func {
@@ -207,6 +209,28 @@ func shell(client *ssh.Client, cols, rows int, onData js.Value, expose func(js.F
 	}, nil
 }
 
+// abandoned lists this page's unfinished uploads that a dropped connection left in
+// the sandbox. Go runs on one thread here, so it needs no lock.
+var abandoned []string
+
+func removeAbandoned(client *ssh.Client) {
+	if len(abandoned) == 0 {
+		return
+	}
+	files, err := sftp.NewClient(client)
+	if err != nil {
+		return
+	}
+	defer files.Close()
+	paths := abandoned
+	abandoned = nil
+	for _, partial := range paths {
+		if err := files.Remove(partial); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			abandoned = append(abandoned, partial)
+		}
+	}
+}
+
 // upload saves to a hidden temporary name first, so a dropped connection can't
 // leave half a file under the real one. next returns the following chunk or null.
 func upload(client *ssh.Client, name string, next js.Value) (err error) {
@@ -223,7 +247,9 @@ func upload(client *ssh.Client, name string, next js.Value) (err error) {
 	defer func() {
 		if err != nil {
 			_ = file.Close()
-			_ = files.Remove(partial)
+			if files.Remove(partial) != nil {
+				abandoned = append(abandoned, partial)
+			}
 		}
 	}()
 	for {

@@ -266,27 +266,83 @@ func TestTimerStopsRuntimes(t *testing.T) {
 	}
 }
 
-// With a limit, a runtime whose cost was never read must not run for long.
+// With a limit, a runtime whose cost is still unknown must not run for long.
 func TestUnpricedRuntimeIsStopped(t *testing.T) {
-	for _, limit := range []float64{0, 3} {
-		f := newFakeColab(t)
-		f.rate = 6
-		now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
-		b := startBroker(t, f, func(c *Config) {
-			c.Limit = limit
-			c.Now = func() time.Time { return now }
+	for _, c := range []struct {
+		name        string
+		limit       float64
+		readOnce    bool // one reading succeeds, but still shows no cost
+		wantStopped bool
+	}{
+		{"no limit", 0, false, false},
+		{"never read", 3, false, true},
+		{"read before the cost shows up", 3, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeColab(t)
+			now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+			b := startBroker(t, f, func(cfg *Config) {
+				cfg.Limit = c.limit
+				cfg.Now = func() time.Time { return now }
+			})
+			f.onStart = func() { f.meterDown = !c.readOnce }
+			b.startRuntime("a")
+			f.meterDown = true
+			now = now.Add(4 * time.Minute)
+			b.enforceOnce(t.Context())
+			if len(f.runtimes) != 2 {
+				t.Fatal("stopped too early")
+			}
+			now = now.Add(time.Minute)
+			b.enforceOnce(t.Context())
+			if stopped := len(f.runtimes) == 1; stopped != c.wantStopped {
+				t.Fatalf("runtimes %v", f.runtimes)
+			}
 		})
-		f.onStart = func() { f.meterDown = true }
-		b.startRuntime("a")
-		now = now.Add(4 * time.Minute)
-		b.enforceOnce(t.Context())
-		if len(f.runtimes) != 2 {
-			t.Fatal("stopped too early")
-		}
+	}
+}
+
+// A runtime that really is free keeps running.
+func TestFreeRuntimeKeepsRunning(t *testing.T) {
+	f := newFakeColab(t)
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	b := startBroker(t, f, func(c *Config) {
+		c.Limit = 3
+		c.Now = func() time.Time { return now }
+	})
+	b.startRuntime("a")
+	for range 60 {
 		now = now.Add(time.Minute)
 		b.enforceOnce(t.Context())
-		if stopped := len(f.runtimes) == 1; stopped != (limit > 0) {
-			t.Fatalf("limit %v: runtimes %v", limit, f.runtimes)
-		}
+	}
+	if len(f.runtimes) != 2 || b.Status().UnitsUsed != 0 {
+		t.Fatalf("runtimes %v, used %v", f.runtimes, b.Status().UnitsUsed)
+	}
+}
+
+// The host starts a runtime before the share's new one shows up in the rate. The
+// later rise must not be taken for the host's.
+func TestHostChangeBeforeTheCostShowsUp(t *testing.T) {
+	start := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	at := func(minutes int) time.Time { return start.Add(time.Duration(minutes) * time.Minute) }
+	host, both, share := []string{"h1"}, []string{"h1", "h2"}, []string{"g1"}
+	var m spending
+	m.observe(at(0), nil, host, 5, 100)
+	m.UnpricedSince = at(0)
+	m.observe(at(0), share, host, 5, 100)
+	m.observe(at(1), share, both, 10, 100)
+	m.observe(at(2), share, both, 16, 100)
+	if m.Rate < 6 {
+		t.Fatalf("the share pays %v/hr for a runtime that costs 6", m.Rate)
+	}
+
+	// Once the cost is known, the host's changes are the host's.
+	m = spending{}
+	m.observe(at(0), nil, host, 5, 100)
+	m.UnpricedSince = at(0)
+	m.observe(at(0), share, host, 11, 100)
+	m.observe(at(1), share, both, 16, 100)
+	if m.Rate != 6 {
+		t.Fatalf("the share pays %v/hr, want 6", m.Rate)
 	}
 }
