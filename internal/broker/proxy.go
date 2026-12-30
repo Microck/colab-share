@@ -247,14 +247,14 @@ func (s *Server) handleAssign(ctx context.Context, w http.ResponseWriter, r *htt
 	}
 	post := r.Method == http.MethodPost
 	if post {
+		s.allocating.Lock()
+		defer s.allocating.Unlock()
 		if reason := s.refuseStart(notebook); reason != "" {
 			deny(w, http.StatusForbidden, reason)
 			return
 		}
 		// Read the meter on both sides of the start, so the rise in the
 		// account's rate is the cost of this runtime.
-		s.allocating.Lock()
-		defer s.allocating.Unlock()
 		if err := s.readMeter(ctx); err != nil && s.limited() {
 			colabFailed(w, "could not check the share's compute units: "+err.Error())
 			return

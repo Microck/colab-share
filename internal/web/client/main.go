@@ -15,6 +15,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"path"
 	"strings"
 	"syscall/js"
@@ -90,9 +91,7 @@ func connect(url, token string) (any, error) {
 		return nil, err
 	}
 	conn := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
-	stuck := time.AfterFunc(replyTimeout, func() { _ = conn.Close() })
-	defer stuck.Stop()
-	sshConn, channels, requests, err := ssh.NewClientConn(conn, "sandbox", &ssh.ClientConfig{
+	sshConn, channels, requests, err := handshake(conn, &ssh.ClientConfig{
 		User:            inv.User,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
 		HostKeyCallback: ssh.FixedHostKey(hostKey),
@@ -100,7 +99,7 @@ func connect(url, token string) (any, error) {
 		HostKeyAlgorithms: []string{hostKey.Type()},
 	})
 	if err != nil {
-		_ = conn.Close()
+		go conn.Close()
 		// Two failures that reconnecting can't fix.
 		if strings.Contains(err.Error(), "unable to authenticate") {
 			return nil, errors.New("rejected")
@@ -111,7 +110,6 @@ func connect(url, token string) (any, error) {
 		return nil, err
 	}
 	client := ssh.NewClient(sshConn, channels, requests)
-	go keepAlive(client)
 	go removeAbandoned(client)
 	// Go keeps each callback, and all it refers to, until it is released.
 	var callbacks []js.Func
@@ -126,7 +124,7 @@ func connect(url, token string) (any, error) {
 		"upload":   expose(async(func(args []js.Value) (any, error) { return nil, upload(client, args[0].String(), args[1]) })),
 		"list":     expose(async(func(args []js.Value) (any, error) { return list(client, args[0].String()) })),
 		"download": expose(async(func(args []js.Value) (any, error) { return nil, download(client, args[0].String(), args[1]) })),
-		"wait":     expose(async(func([]js.Value) (any, error) { return nil, client.Wait() })),
+		"wait":     expose(async(func([]js.Value) (any, error) { return nil, waitUntilLost(client) })),
 		// The page must not use the connection or its shell after this.
 		"close": expose(js.FuncOf(func(js.Value, []js.Value) any {
 			go client.Close()
@@ -138,16 +136,53 @@ func connect(url, token string) (any, error) {
 	}, nil
 }
 
-// keepAlive closes a connection that stops answering, for example after the guest
-// changes networks. The browser itself can take minutes to notice.
-func keepAlive(client *ssh.Client) {
+// Closing a WebSocket waits for the other side, which can take a minute on a dead
+// network. So the functions below return when time is up and close it afterwards.
+
+func handshake(conn net.Conn, config *ssh.ClientConfig) (ssh.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+	type result struct {
+		conn     ssh.Conn
+		channels <-chan ssh.NewChannel
+		requests <-chan *ssh.Request
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var r result
+		r.conn, r.channels, r.requests, r.err = ssh.NewClientConn(conn, "sandbox", config)
+		done <- r
+	}()
+	select {
+	case r := <-done:
+		return r.conn, r.channels, r.requests, r.err
+	case <-time.After(replyTimeout):
+		return nil, nil, nil, errors.New("the sandbox did not answer")
+	}
+}
+
+// waitUntilLost returns when the connection ends or stops answering, for example
+// after the guest changes networks. The browser can take minutes to notice that.
+func waitUntilLost(client *ssh.Client) error {
+	ended := make(chan error, 1)
+	go func() { ended <- client.Wait() }()
 	for {
-		time.Sleep(15 * time.Second)
-		stuck := time.AfterFunc(replyTimeout, func() { _ = client.Close() })
-		_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-		stuck.Stop()
-		if err != nil {
-			return
+		select {
+		case err := <-ended:
+			return err
+		case <-time.After(15 * time.Second):
+		}
+		answered := make(chan error, 1)
+		go func() {
+			_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+			answered <- err
+		}()
+		select {
+		case err := <-answered:
+			if err != nil {
+				return err
+			}
+		case <-time.After(replyTimeout):
+			return errors.New("the connection stopped answering")
 		}
 	}
 }

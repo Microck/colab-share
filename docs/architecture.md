@@ -42,7 +42,7 @@ If yours and the guest's change between two readings, or yours change before the
 
 The broker checks again at the moment the units should run out. If Colab doesn't answer, it keeps counting at the last known rate and tries again every minute. If it can't learn what a new runtime costs within five minutes, it stops the share's runtimes. If your machine sleeps, nothing can stop the runtimes until it wakes. The count is an estimate built from Colab's hourly rate, so it can differ slightly from your bill.
 
-A runtime that costs no compute units, such as one on a free account, doesn't use up the limit. Use `--ttl` as well.
+If the account's whole rate is zero, such as on a free account, the limit never runs out. Use `--ttl` as well.
 
 ## the web link
 

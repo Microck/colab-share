@@ -24,7 +24,7 @@ func main() {
 		StaticDir: "/www",
 	}
 	go g.Run(ctx)
-	srv := &http.Server{Addr: ":8080", Handler: g.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: ":8080", Handler: g.Handler(), ReadTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()

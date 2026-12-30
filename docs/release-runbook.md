@@ -8,7 +8,7 @@ A release is a `vX.Y.Z` tag on `main` and a GitHub release with binaries. The ta
 - minor for new features, and for breaking changes while the version is below 1.0
 - major for breaking changes after that
 
-Go rejects a `v2.0.0` tag for the current module path. Before a v2 release, change the path in `go.mod` and every import to `github.com/Microck/colab-share/v2`, and use the new path in `README.md` and step 5. The same applies to each later major version.
+Go rejects a `v2.0.0` tag for the current module path. Before a v2 release, change the path in `go.mod`, every import and the `LDFLAGS` line of the `Makefile` to `github.com/Microck/colab-share/v2`, and use the new path in `README.md` and step 5. The same applies to each later major version.
 
 Check that the version is new.
 
