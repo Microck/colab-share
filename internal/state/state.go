@@ -23,11 +23,12 @@ const (
 	TransportTailscale     Transport = "tailscale"
 	TransportBoth          Transport = "both"
 	TransportTailscaleNode Transport = "tailscale-node"
+	TransportWeb           Transport = "web"
 )
 
 // Endpoint describes one concrete host:port route into a share's sandbox.
 type Endpoint struct {
-	Kind string `json:"kind"` // tailscale-node | tailscale | ssh-public | ssh-lan
+	Kind string `json:"kind"` // tailscale-node | tailscale | ssh-public | ssh-lan | web
 	Host string `json:"host"`
 	Port int    `json:"port"`
 }
@@ -59,6 +60,7 @@ type Share struct {
 	BrokerSecret    string     `json:"broker_secret"`
 	TTLSeconds      int64      `json:"ttl_seconds,omitempty"`
 	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	UnitLimit       float64    `json:"unit_limit,omitempty"`
 	Memory          string     `json:"memory"`
 	CPUs            string     `json:"cpus"`
 	HostPublicKey   string     `json:"host_public_key"`
@@ -75,6 +77,8 @@ type Share struct {
 	BrokerContainer         string     `json:"broker_container"`
 	SandboxContainer        string     `json:"sandbox_container"`
 	TSContainer             string     `json:"ts_container,omitempty"`
+	WebContainer            string     `json:"web_container,omitempty"`
+	TunnelContainer         string     `json:"tunnel_container,omitempty"`
 	HomeVolume              string     `json:"home_volume"`
 	TSVolume                string     `json:"ts_volume,omitempty"`
 }

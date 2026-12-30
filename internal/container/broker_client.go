@@ -45,6 +45,12 @@ func (c *BrokerClient) SetTTL(ctx context.Context, ttlSeconds int64) (*broker.St
 	return c.status(ctx, http.MethodPost, "/ttl", body)
 }
 
+// SetLimit changes the share's compute units. Zero removes the limit.
+func (c *BrokerClient) SetLimit(ctx context.Context, units float64) (*broker.Status, error) {
+	body, _ := json.Marshal(map[string]float64{"units": units})
+	return c.status(ctx, http.MethodPost, "/limit", body)
+}
+
 // Release blocks the guest and stops the share's Colab runtimes. It can wait for
 // one allocation to finish and then up to the broker's own limit to stop them.
 func (c *BrokerClient) Release(ctx context.Context) (*broker.ReleaseResult, error) {

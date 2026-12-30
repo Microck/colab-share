@@ -142,7 +142,7 @@ func Decode(token string) (*Payload, error) {
 			return nil, errors.New("invalid invite host or port")
 		}
 		switch ep.Kind {
-		case "ssh-public", "ssh-lan", "tailscale", "tailscale-node":
+		case "ssh-public", "ssh-lan", "tailscale", "tailscale-node", "web":
 		default:
 			return nil, errors.New("unknown invite transport")
 		}
@@ -278,13 +278,16 @@ func RenderKnownHosts(endpoints []state.Endpoint, hostPubKey string) string {
 }
 
 // RenderSSHCommand formats a copy-pasteable standard ssh command.
-func RenderSSHCommand(ep state.Endpoint, user, identityPath, knownHostsPath string) string {
+func RenderSSHCommand(ep state.Endpoint, user, identityPath, knownHostsPath, proxyCommand string) string {
 	parts := []string{"ssh"}
 	if identityPath != "" {
 		parts = append(parts, "-i", ShellQuote(identityPath))
 	}
 	if knownHostsPath != "" {
 		parts = append(parts, "-o", "UserKnownHostsFile="+ShellQuote(knownHostsPath), "-o", "StrictHostKeyChecking=yes")
+	}
+	if proxyCommand != "" {
+		parts = append(parts, "-o", ShellQuote("ProxyCommand="+proxyCommand))
 	}
 	if ep.Port != 22 {
 		parts = append(parts, "-p", fmt.Sprintf("%d", ep.Port))
@@ -295,7 +298,7 @@ func RenderSSHCommand(ep state.Endpoint, user, identityPath, knownHostsPath stri
 
 // RenderSSHConfig formats a clean ~/.ssh/config Host block for SSH, SCP, rsync,
 // and VS Code Remote-SSH.
-func RenderSSHConfig(alias string, ep state.Endpoint, user, identityPath, knownHostsPath string) string {
+func RenderSSHConfig(alias string, ep state.Endpoint, user, identityPath, knownHostsPath, proxyCommand string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Host %s\n", alias)
 	fmt.Fprintf(&b, "  HostName %s\n", ep.Host)
@@ -308,6 +311,9 @@ func RenderSSHConfig(alias string, ep state.Endpoint, user, identityPath, knownH
 	if knownHostsPath != "" {
 		fmt.Fprintf(&b, "  UserKnownHostsFile %q\n", knownHostsPath)
 		fmt.Fprintf(&b, "  StrictHostKeyChecking yes\n")
+	}
+	if proxyCommand != "" {
+		fmt.Fprintf(&b, "  ProxyCommand %s\n", proxyCommand)
 	}
 	fmt.Fprintf(&b, "  ServerAliveInterval 30\n")
 	return b.String()

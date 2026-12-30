@@ -31,4 +31,4 @@ ClientAliveInterval 30
 ClientAliveCountMax 3
 
 Subsystem sftp internal-sftp
-SetEnv PATH=/usr/local/bin:/usr/bin:/bin PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring
+SetEnv LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring

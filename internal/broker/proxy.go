@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -21,9 +23,12 @@ const (
 	// than this, so `down` can outlast an allocation that is already running.
 	colabTimeout = 150 * time.Second
 
-	// Notebook IDs kept while an allocation has no known result. A guest retrying
-	// for scarce GPUs creates a new ID each time, so the oldest ones drop off.
+	// Notebook IDs kept after a lookup. A guest retrying for scarce GPUs creates
+	// a new ID each time, so the oldest ones drop off.
 	maxPending = 20
+
+	// How long a start with no known result may still turn into a runtime.
+	startGrace = 10 * time.Minute
 
 	// Marks refusals made by the broker, so the sandbox can tell them from
 	// Google's own errors and print the reason.
@@ -109,20 +114,46 @@ func (s *Server) guest(next func(context.Context, http.ResponseWriter, *http.Req
 			deny(w, http.StatusUnauthorized, "invalid share secret")
 			return
 		}
-		// The release handler takes the write lock after pausing, so it sees
-		// the result of every allocation that got past this check.
-		s.inflight.RLock()
-		defer s.inflight.RUnlock()
-		if reason := s.admit(); reason != "" {
-			deny(w, http.StatusForbidden, reason)
-			return
-		}
-		// Google may finish an allocation after the guest disconnects. Keep
-		// reading, or the share loses track of a runtime that costs money.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), colabTimeout)
-		defer cancel()
-		next(ctx, w, r)
+		reply := &heldReply{header: w.Header()}
+		s.guestCall(reply, r, next)
+		reply.sendTo(w)
 	}
+}
+
+func (s *Server) guestCall(w http.ResponseWriter, r *http.Request, next func(context.Context, http.ResponseWriter, *http.Request)) {
+	// Stopping the share takes the write lock, so it sees the result of every
+	// allocation that got past this check.
+	s.inflight.RLock()
+	defer s.inflight.RUnlock()
+	if reason := s.admit(); reason != "" {
+		deny(w, http.StatusForbidden, reason)
+		return
+	}
+	if notice := s.notice(); notice != "" {
+		w.Header().Set(noticeHeader, notice)
+	}
+	// Google may finish an allocation after the guest disconnects. Keep
+	// reading, or the share loses track of a runtime that costs money.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), colabTimeout)
+	defer cancel()
+	next(ctx, w, r)
+}
+
+// heldReply keeps a response in memory until inflight is released. Otherwise a
+// guest who stops reading could hold the lock and keep the share from stopping.
+type heldReply struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (h *heldReply) Header() http.Header         { return h.header }
+func (h *heldReply) WriteHeader(status int)      { h.status = status }
+func (h *heldReply) Write(b []byte) (int, error) { return h.body.Write(b) }
+
+func (h *heldReply) sendTo(w http.ResponseWriter) {
+	w.WriteHeader(h.status)
+	_, _ = w.Write(h.body.Bytes())
 }
 
 func (s *Server) admit() string {
@@ -132,7 +163,7 @@ func (s *Server) admit() string {
 	if s.Paused {
 		return "share is paused by host"
 	}
-	if s.ExpiresAt != nil && !now.Before(*s.ExpiresAt) {
+	if s.expired(now) {
 		return "share TTL has expired"
 	}
 	s.requestCount++
@@ -141,6 +172,19 @@ func (s *Server) admit() string {
 }
 
 func (s *Server) handleUsage(ctx context.Context, w http.ResponseWriter, r *http.Request) {
+	if s.limited() {
+		// Skip a fresh reading while a runtime is starting. It can take minutes.
+		if s.allocating.TryLock() {
+			err := s.readMeter(ctx)
+			s.allocating.Unlock()
+			if err != nil {
+				colabFailed(w, err.Error())
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, s.usage())
+		return
+	}
 	reply, err := s.colab(ctx, http.MethodGet, "/tun/m/ccu-info", nil, "")
 	if err != nil {
 		colabFailed(w, err.Error())
@@ -186,8 +230,9 @@ type assignment struct {
 // and returns either a one-time token or the runtime already using that ID.
 // POST spends the token.
 //
-// The broker must see an ID unassigned before it accepts a runtime for it.
-// Otherwise a guest who learned the ID of the host's notebook could claim it.
+// The broker must see an ID unassigned before it sends a POST, and accepts a
+// runtime only for an ID it sent one for. Otherwise a guest who learned the ID of
+// the host's notebook could claim its runtime.
 func (s *Server) handleAssign(ctx context.Context, w http.ResponseWriter, r *http.Request) {
 	query := url.Values{}
 	for _, key := range []string{"nbh", "variant", "accelerator", "shape"} {
@@ -201,14 +246,42 @@ func (s *Server) handleAssign(ctx context.Context, w http.ResponseWriter, r *htt
 		return
 	}
 	post := r.Method == http.MethodPost
-	if post && !s.isPending(notebook) {
-		deny(w, http.StatusForbidden, "this share has not looked up that notebook")
-		return
+	if post {
+		s.allocating.Lock()
+		defer s.allocating.Unlock()
+		if reason := s.refuseStart(notebook); reason != "" {
+			deny(w, http.StatusForbidden, reason)
+			return
+		}
+		// Read the meter on both sides of the start, so the rise in the
+		// account's rate is the cost of this runtime.
+		if err := s.readMeter(ctx); err != nil && s.limited() {
+			colabFailed(w, "could not check the share's compute units: "+err.Error())
+			return
+		}
+		s.mu.Lock()
+		usedUp := s.usedUp()
+		s.mu.Unlock()
+		if usedUp {
+			deny(w, http.StatusForbidden, "this share has used all its compute units")
+			return
+		}
+		// Save this first, so the runtime can be found even if Colab's answer is
+		// lost or the broker restarts.
+		err := s.changePolicy(func(p *accessPolicy) {
+			p.Pending = without(p.Pending, notebook)
+			p.Started = withoutKey(p.Started, notebook)
+			p.Started[notebook] = s.nowFn().UTC()
+		})
+		if err != nil {
+			deny(w, http.StatusInternalServerError, "the broker could not record this request")
+			return
+		}
 	}
 
 	reply, err := s.colab(ctx, r.Method, "/tun/m/assign", query, r.Header.Get("X-Goog-Colab-Token"))
 	if err != nil {
-		// The notebook stays pending because Google may still have started it.
+		// The notebook stays in Started because Google may still start it.
 		colabFailed(w, err.Error())
 		return
 	}
@@ -222,11 +295,19 @@ func (s *Server) handleAssign(ctx context.Context, w http.ResponseWriter, r *htt
 
 	switch {
 	case got.Endpoint != "":
-		if !s.owns(got.Endpoint) && !s.isPending(notebook) {
+		if !s.owns(got.Endpoint) && !s.hasStarted(notebook) {
 			deny(w, http.StatusForbidden, "that runtime was not started by this share")
 			return
 		}
 		s.own(got.Endpoint, notebook)
+		if post {
+			// A failed reading is retried by Enforce and charged from here.
+			s.record(func(p *accessPolicy) { p.charge(s.nowFn().UTC(), p.Rate, p.Balance) })
+			if err := s.readMeter(ctx); err != nil {
+				log.Printf("could not read the new runtime's cost: %v", err)
+			}
+			s.recheck()
+		}
 	case !post && reply.status == http.StatusOK:
 		err := s.changePolicy(func(p *accessPolicy) {
 			p.Pending = append(without(p.Pending, notebook), notebook)
@@ -240,7 +321,7 @@ func (s *Server) handleAssign(ctx context.Context, w http.ResponseWriter, r *htt
 		}
 	case post && reply.status >= 400 && reply.status < 500:
 		// A clear refusal, such as no quota. Nothing was started.
-		s.record(func(p *accessPolicy) { p.Pending = without(p.Pending, notebook) })
+		s.record(func(p *accessPolicy) { p.Started = withoutKey(p.Started, notebook) })
 	}
 	reply.send(w)
 }
@@ -258,6 +339,7 @@ func (s *Server) handleUnassign(ctx context.Context, w http.ResponseWriter, r *h
 	}
 	if r.Method == http.MethodPost && reply.status == http.StatusOK {
 		s.disown(endpoint)
+		s.recheck()
 	}
 	reply.send(w)
 }
@@ -284,22 +366,35 @@ func (s *Server) handleAdminRelease(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.releaseRuntimes(ctx))
 }
 
+// resolveStarted finds out what happened to starts that got no clear answer. The
+// caller holds allocating, or inflight for writing.
+func (s *Server) resolveStarted(ctx context.Context) error {
+	s.mu.Lock()
+	started := maps.Clone(s.Started)
+	s.mu.Unlock()
+	var errs []error
+	for notebook, since := range started {
+		var got assignment
+		if err := s.colabJSON(ctx, http.MethodGet, "/tun/m/assign", url.Values{"nbh": {notebook}}, "", &got); err != nil {
+			errs = append(errs, err)
+		} else if got.Endpoint != "" {
+			s.own(got.Endpoint, notebook)
+		} else if s.nowFn().Sub(since) > startGrace {
+			s.record(func(p *accessPolicy) { p.Started = withoutKey(p.Started, notebook) })
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// releaseRuntimes needs inflight held for writing.
 func (s *Server) releaseRuntimes(ctx context.Context) ReleaseResult {
 	result := ReleaseResult{Stopped: []string{}, Failed: []string{}}
 	fail := func(what string, err error) {
 		result.Failed = append(result.Failed, fmt.Sprintf("%s: %v", what, err))
 	}
 
-	s.mu.Lock()
-	pending := slices.Clone(s.Pending)
-	s.mu.Unlock()
-	for _, notebook := range pending {
-		var got assignment
-		if err := s.colabJSON(ctx, http.MethodGet, "/tun/m/assign", url.Values{"nbh": {notebook}}, "", &got); err != nil {
-			fail("unfinished request", err)
-		} else if got.Endpoint != "" {
-			s.own(got.Endpoint, notebook)
-		}
+	if err := s.resolveStarted(ctx); err != nil {
+		fail("unfinished request", err)
 	}
 
 	s.mu.Lock()
@@ -334,6 +429,13 @@ func (s *Server) releaseRuntimes(ctx context.Context) ReleaseResult {
 		s.disown(endpoint)
 		result.Stopped = append(result.Stopped, endpoint)
 	}
+	if len(result.Failed) == 0 {
+		// Nothing is left to pay for, even if the next reading fails.
+		s.record(func(p *accessPolicy) {
+			p.charge(s.nowFn().UTC(), p.Rate, p.Balance)
+			p.Rate, p.ShareRunning, p.UnpricedSince = 0, nil, time.Time{}
+		})
+	}
 	return result
 }
 
@@ -357,10 +459,33 @@ func (s *Server) owns(endpoint string) bool {
 	return endpoint != "" && slices.Contains(s.Runtimes, endpoint)
 }
 
-func (s *Server) isPending(notebook string) bool {
+func (s *Server) limited() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Contains(s.Pending, notebook)
+	return s.Limit > 0
+}
+
+func (s *Server) hasStarted(notebook string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.Started[notebook]
+	return ok
+}
+
+// refuseStart returns why a notebook may not be sent to Colab, or nothing.
+func (s *Server) refuseStart(notebook string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, again := s.Started[notebook]; again {
+		return ""
+	}
+	if !slices.Contains(s.Pending, notebook) {
+		return "this share has not looked up that notebook"
+	}
+	if len(s.Started) >= maxPending {
+		return "too many starts have no answer from Colab yet, try again later"
+	}
+	return ""
 }
 
 // record notes something that already happened at Colab. Unlike changePolicy, it
@@ -376,8 +501,11 @@ func (s *Server) record(change func(*accessPolicy)) {
 
 func (s *Server) own(endpoint, notebook string) {
 	s.record(func(p *accessPolicy) {
+		if !slices.Contains(p.Runtimes, endpoint) && p.UnpricedSince.IsZero() {
+			p.UnpricedSince = s.nowFn().UTC()
+		}
 		p.Runtimes = append(without(p.Runtimes, endpoint), endpoint)
-		p.Pending = without(p.Pending, notebook)
+		p.Started = withoutKey(p.Started, notebook)
 	})
 }
 
@@ -385,7 +513,17 @@ func (s *Server) disown(endpoint string) {
 	s.record(func(p *accessPolicy) { p.Runtimes = without(p.Runtimes, endpoint) })
 }
 
-// without returns a copy, so a failed save never alters the live policy.
+// without and withoutKey return copies, so a failed save never alters the live
+// policy.
 func without(list []string, item string) []string {
 	return slices.DeleteFunc(slices.Clone(list), func(v string) bool { return v == item })
+}
+
+func withoutKey(started map[string]time.Time, notebook string) map[string]time.Time {
+	next := maps.Clone(started)
+	if next == nil {
+		next = map[string]time.Time{}
+	}
+	delete(next, notebook)
+	return next
 }

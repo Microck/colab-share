@@ -1,0 +1,94 @@
+:root {
+  color-scheme: dark;
+  --bg: #15131a;
+  --raised: #221f2a;
+  --line: #3a3645;
+  --text: #ece9f2;
+  --quiet: #aca6ba;
+  --link: #8fbcff;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 system-ui, sans-serif;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+}
+h1, h2 { font-size: inherit; font-weight: 600; margin: 0; }
+h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#info { margin: 0 auto 0 4px; color: var(--quiet); font-variant-numeric: tabular-nums; }
+button {
+  font: inherit;
+  color: inherit;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 14px;
+  min-height: 36px;
+  cursor: pointer;
+}
+button:hover:enabled { background: var(--line); }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+#terminal { flex: 1; min-height: 0; overflow: hidden; }
+/* The size calculation counts padding here, but not on the parent. */
+.xterm { height: 100%; padding: 12px 4px 8px 16px; }
+.xterm .xterm-viewport { background: var(--bg) !important; } /* black by default */
+#terminal.dropping { outline: 2px dashed var(--link); outline-offset: -8px; }
+#message {
+  position: fixed;
+  left: 50%;
+  bottom: 32px;
+  transform: translateX(-50%);
+  width: min(420px, calc(100% - 32px));
+  padding: 16px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+#message p { margin: 4px 0 0; }
+dialog {
+  width: min(520px, calc(100% - 32px));
+  max-height: 80dvh;
+  padding: 16px;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+dialog::backdrop { background: rgb(0 0 0 / .5); }
+dialog form { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+dialog h2 { overflow-wrap: anywhere; }
+dialog ul { list-style: none; margin: 12px 0 0; padding: 0; }
+dialog li button {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  padding: 9px 4px;
+  overflow-wrap: anywhere;
+}
+dialog li span { color: var(--quiet); white-space: nowrap; }
+
+@media (max-width: 560px) {
+  header { flex-wrap: wrap; row-gap: 4px; }
+  h1 { flex: 1; }
+  #info { order: 1; flex-basis: 100%; margin: 0; }
+}

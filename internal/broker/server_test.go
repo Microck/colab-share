@@ -23,9 +23,12 @@ type fakeColab struct {
 	refreshes  int
 	calls      int
 	runtimes   map[string]string // endpoint to notebook ID
-	loseReply  bool              // start the runtime but answer 503
+	onStart    func()
+	loseReply  bool // start the runtime but answer 503
 	failStop   bool
 	redirectTo string
+	rate       float64 // units per hour for each runtime, including the host's
+	meterDown  bool
 }
 
 func newFakeColab(t *testing.T) *fakeColab {
@@ -52,7 +55,11 @@ func newFakeColab(t *testing.T) *fakeColab {
 			http.Redirect(w, r, f.redirectTo, http.StatusFound)
 			return
 		}
-		reply(w, map[string]any{"currentBalance": 88.5})
+		if f.meterDown {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		reply(w, map[string]any{"currentBalance": 88.5, "consumptionRateHourly": f.rate * float64(len(f.runtimes)), "assignmentsCount": len(f.runtimes)})
 	})
 	mux.HandleFunc("GET /tun/m/assignments", func(w http.ResponseWriter, r *http.Request) {
 		list := []any{}
@@ -78,6 +85,9 @@ func newFakeColab(t *testing.T) *fakeColab {
 			return
 		}
 		f.runtimes["run-"+notebook] = notebook
+		if f.onStart != nil {
+			f.onStart()
+		}
 		if f.loseReply {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
@@ -239,7 +249,7 @@ func TestGuestRunsAndStopsOwnRuntime(t *testing.T) {
 	// A refused allocation leaves nothing to clean up.
 	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=b", "", 200)
 	b.guestCall(http.MethodPost, "/tun/m/assign?nbh=b&accelerator=H100", "xsrf", 400)
-	if len(b.Pending) != 0 || len(b.Runtimes) != 0 {
+	if len(b.Pending) != 0 || len(b.Started) != 0 || len(b.Runtimes) != 0 {
 		t.Fatalf("stale records: %+v", b.accessPolicy)
 	}
 	for i := range maxPending + 5 {
@@ -321,12 +331,15 @@ func TestRuntimeIsTrackedWhenSavingFails(t *testing.T) {
 	}
 	b := startBroker(t, f, func(c *Config) { c.PolicyPath = filepath.Join(dir, "policy.json") })
 	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=a", "", 200)
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatal(err)
-	}
+	b.guestCall(http.MethodGet, "/tun/m/assign?nbh=b", "", 200)
+	f.onStart = func() { _ = os.RemoveAll(dir) }
 	b.guestCall(http.MethodPost, "/tun/m/assign?nbh=a", "xsrf", 200)
 	if !b.owns("run-a") {
 		t.Fatal("lost track of a running runtime")
+	}
+	b.guestCall(http.MethodPost, "/tun/m/assign?nbh=b", "xsrf", 500)
+	if f.runtimes["run-b"] != "" {
+		t.Fatal("started a runtime it could not record")
 	}
 }
 

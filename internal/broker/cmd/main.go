@@ -45,22 +45,36 @@ func main() {
 		}
 	}
 
+	var limit float64
+	if raw := os.Getenv("COLAB_SHARE_LIMIT"); raw != "" {
+		if limit, err = strconv.ParseFloat(raw, 64); err != nil {
+			log.Fatalf("parse COLAB_SHARE_LIMIT: %v", err)
+		}
+	}
+
 	srv, err := broker.New(broker.Config{
 		Auth:         *authCfg,
 		PolicyPath:   "/var/lib/colab-share/policy.json",
 		BrokerSecret: brokerSecret,
 		AdminSecret:  adminSecret,
 		ExpiresAt:    expiresAt,
+		Limit:        limit,
 		ColabURL:     os.Getenv("COLAB_SHARE_COLAB_URL"),
 	})
 	if err != nil {
 		log.Fatalf("init broker: %v", err)
 	}
 
+	enforceCtx, stopEnforcing := context.WithCancel(context.Background())
+	defer stopEnforcing()
+	go srv.Enforce(enforceCtx)
+
 	guestHTTP := &http.Server{
 		Addr:              guestAddr,
 		Handler:           srv.GuestHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      4 * time.Minute, // longer than the slowest allocation
 	}
 	adminHTTP := &http.Server{
 		Addr:              adminAddr,

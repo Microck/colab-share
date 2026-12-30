@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -115,7 +117,10 @@ func StartRemoteFlow(allowDrive bool, ep Endpoints) (*FlowSession, error) {
 	// The copy-paste redirect belongs to the installed Colab CLI client.
 	path := os.Getenv("COLAB_SHARE_OAUTH_CONFIG")
 	if path == "" {
-		return nil, errors.New("set COLAB_SHARE_OAUTH_CONFIG to the Colab CLI oauth_config.json file or run 'colab-share auth --import-adc'")
+		path = installedClientConfig()
+	}
+	if path == "" {
+		return nil, errors.New("could not find Google's Colab CLI, which a new login needs; install it with 'pip install google-colab-cli', or if you already have it, set COLAB_SHARE_OAUTH_CONFIG to the oauth_config.json in its colab_cli package")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -160,6 +165,28 @@ func StartRemoteFlow(allowDrive bool, ep Endpoints) (*FlowSession, error) {
 		ClientSecret: config.Installed.ClientSecret,
 		Endpoints:    ep,
 	}, nil
+}
+
+// installedClientConfig finds the client config inside the installed Colab CLI.
+// pip, pipx and uv all put the command next to the packages it uses. A pyenv-style
+// shim doesn't, so those need COLAB_SHARE_OAUTH_CONFIG.
+func installedClientConfig() string {
+	command, err := exec.LookPath("colab")
+	if err != nil {
+		return ""
+	}
+	if command, err = filepath.EvalSymlinks(command); err != nil {
+		return ""
+	}
+	// Match inside the root only, because its own path may contain brackets.
+	root := filepath.Dir(filepath.Dir(command))
+	for _, packages := range []string{"lib/python*/site-packages", "lib/python*/dist-packages", "Lib/site-packages", "site-packages"} {
+		found, _ := fs.Glob(os.DirFS(root), packages+"/colab_cli/oauth_config.json")
+		if len(found) > 0 {
+			return filepath.Join(root, filepath.FromSlash(found[len(found)-1]))
+		}
+	}
+	return ""
 }
 
 // ExchangeCode swaps a pasted Google authorization code for a HostAuth record
