@@ -33,7 +33,7 @@ func TestWebLink(t *testing.T) {
 	}
 	hostDir, guestDir, home := t.TempDir(), t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
-	run := func(dir string, args ...string) (int, string, string) {
+	runWith := func(ctx context.Context, dir string, args ...string) (int, string, string) {
 		var out, errOut bytes.Buffer
 		app := &cli.App{
 			Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errOut,
@@ -46,6 +46,7 @@ func TestWebLink(t *testing.T) {
 		code := app.Run(ctx, append([]string{"--state-dir", dir, "--no-input"}, args...))
 		return code, out.String(), errOut.String()
 	}
+	run := func(dir string, args ...string) (int, string, string) { return runWith(ctx, dir, args...) }
 	must := func(dir string, args ...string) string {
 		t.Helper()
 		code, out, errOut := run(dir, args...)
@@ -66,7 +67,12 @@ func TestWebLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := fmt.Sprintf("web-%d", time.Now().UnixNano())
-	defer run(hostDir, "down", name, "--purge", "--force")
+	defer func() {
+		// The test's own context may have run out.
+		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		runWith(cleanup, hostDir, "down", name, "--purge", "--force")
+	}()
 
 	var up struct {
 		Link  string `json:"link"`

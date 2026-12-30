@@ -40,7 +40,7 @@ Colab reports one hourly rate for the whole account, with a list of what is runn
 
 If yours and the guest's change between two readings, the broker can't tell them apart. It counts the whole rate against the share until one side changes again, so a limit can stop a share early in that case. It does the same if a guest's runtime still looks free after three minutes.
 
-The broker checks again at the moment the units should run out. If Colab doesn't answer, it keeps counting at the last known rate and tries again every minute. If your machine sleeps, nothing can stop the runtimes until it wakes. The count is an estimate built from Colab's hourly rate, so it can differ slightly from your bill.
+The broker checks again at the moment the units should run out. If Colab doesn't answer, it keeps counting at the last known rate and tries again every minute. If it can't learn what a new runtime costs within five minutes, it stops the share's runtimes. If your machine sleeps, nothing can stop the runtimes until it wakes. The count is an estimate built from Colab's hourly rate, so it can differ slightly from your bill.
 
 A runtime that costs no compute units, such as one on a free account, doesn't use up the limit. Use `--ttl` as well.
 

@@ -682,18 +682,18 @@ FLAGS:
 	if err == nil && (web || transport == state.TransportTailscaleNode) {
 		err = store.SaveShare(sh)
 	}
-	if err != nil {
-		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		return errors.Join(err, rt.StopShare(cleanup, sh, store, false))
-	}
-
 	var linkErr error
-	if web {
+	if err == nil && web {
 		if !opts.Quiet && !opts.JSON {
 			fmt.Fprintln(a.Stderr, "Waiting for Cloudflare to publish the link. This can take a few seconds or several minutes...")
 		}
 		linkErr = container.WaitWebLink(ctx, sh, webLinkWait)
+		err = ctx.Err() // Ctrl+C cancels the share, unlike a slow link
+	}
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return errors.Join(err, rt.StopShare(cleanup, sh, store, false))
 	}
 
 	invPayload, err := invite.FromShare(sh, sh.EphemeralKeySeed != "")

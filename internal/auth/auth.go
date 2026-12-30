@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -177,11 +178,12 @@ func installedClientConfig() string {
 	if command, err = filepath.EvalSymlinks(command); err != nil {
 		return ""
 	}
+	// Match inside the root only, because its own path may contain brackets.
 	root := filepath.Dir(filepath.Dir(command))
 	for _, packages := range []string{"lib/python*/site-packages", "lib/python*/dist-packages", "Lib/site-packages", "site-packages"} {
-		found, _ := filepath.Glob(filepath.Join(root, filepath.FromSlash(packages), "colab_cli", "oauth_config.json"))
+		found, _ := fs.Glob(os.DirFS(root), packages+"/colab_cli/oauth_config.json")
 		if len(found) > 0 {
-			return found[len(found)-1]
+			return filepath.Join(root, filepath.FromSlash(found[len(found)-1]))
 		}
 	}
 	return ""

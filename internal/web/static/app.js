@@ -248,7 +248,10 @@ function size(bytes) {
   return `${i ? bytes.toFixed(1) : bytes} ${units[i]}`;
 }
 
+// Counts folder requests, so an answer that arrives late is ignored.
+let browsing = 0;
 async function browse(folder) {
+  const request = ++browsing;
   const list = $("browser").querySelector("ul");
   const add = (label, detail, onclick) => {
     const button = document.createElement("button");
@@ -266,8 +269,10 @@ async function browse(folder) {
     entries = await connection.list(folder);
   } catch (error) {
     console.error(error);
+    if (request !== browsing) return;
     return note("Couldn't list the files. Try again.");
   }
+  if (request !== browsing) return;
   entries.sort((a, b) => b.dir - a.dir || a.name.localeCompare(b.name));
   $("folder").textContent = `work${folder}`;
   list.replaceChildren();
@@ -285,7 +290,10 @@ async function browse(folder) {
   if (!$("browser").open) $("browser").showModal();
 }
 $("files").onclick = () => browse("");
-$("browser").onclose = () => term.focus();
+$("browser").onclose = () => {
+  browsing++;
+  term.focus();
+};
 
 async function download(path, entry) {
   $("browser").close();

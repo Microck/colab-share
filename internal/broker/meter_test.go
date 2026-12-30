@@ -265,3 +265,28 @@ func TestTimerStopsRuntimes(t *testing.T) {
 		t.Fatal(page)
 	}
 }
+
+// With a limit, a runtime whose cost was never read must not run for long.
+func TestUnpricedRuntimeIsStopped(t *testing.T) {
+	for _, limit := range []float64{0, 3} {
+		f := newFakeColab(t)
+		f.rate = 6
+		now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+		b := startBroker(t, f, func(c *Config) {
+			c.Limit = limit
+			c.Now = func() time.Time { return now }
+		})
+		f.onStart = func() { f.meterDown = true }
+		b.startRuntime("a")
+		now = now.Add(4 * time.Minute)
+		b.enforceOnce(t.Context())
+		if len(f.runtimes) != 2 {
+			t.Fatal("stopped too early")
+		}
+		now = now.Add(time.Minute)
+		b.enforceOnce(t.Context())
+		if stopped := len(f.runtimes) == 1; stopped != (limit > 0) {
+			t.Fatalf("limit %v: runtimes %v", limit, f.runtimes)
+		}
+	}
+}

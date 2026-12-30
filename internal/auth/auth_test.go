@@ -166,7 +166,7 @@ func TestImportChecksGrantedScopes(t *testing.T) {
 }
 
 func TestFindsInstalledColabCLI(t *testing.T) {
-	root := t.TempDir()
+	root := filepath.Join(t.TempDir(), "[project]") // brackets are glob syntax
 	packages := filepath.Join(root, "tool", "lib", "python3.12", "site-packages", "colab_cli")
 	bin := filepath.Join(root, "bin")
 	for _, dir := range []string{packages, filepath.Join(root, "tool", "bin"), bin} {

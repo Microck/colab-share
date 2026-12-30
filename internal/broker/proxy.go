@@ -433,7 +433,7 @@ func (s *Server) releaseRuntimes(ctx context.Context) ReleaseResult {
 		// Nothing is left to pay for, even if the next reading fails.
 		s.record(func(p *accessPolicy) {
 			p.charge(s.nowFn().UTC(), p.Rate, p.Balance)
-			p.Rate, p.ShareRunning = 0, nil
+			p.Rate, p.ShareRunning, p.UnpricedSince = 0, nil, time.Time{}
 		})
 	}
 	return result
@@ -501,6 +501,9 @@ func (s *Server) record(change func(*accessPolicy)) {
 
 func (s *Server) own(endpoint, notebook string) {
 	s.record(func(p *accessPolicy) {
+		if !slices.Contains(p.Runtimes, endpoint) && p.UnpricedSince.IsZero() {
+			p.UnpricedSince = s.nowFn().UTC()
+		}
 		p.Runtimes = append(without(p.Runtimes, endpoint), endpoint)
 		p.Started = withoutKey(p.Started, notebook)
 	})

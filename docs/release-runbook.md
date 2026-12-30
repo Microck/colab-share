@@ -41,6 +41,8 @@ make cross-build VERSION=vX.Y.Z
 (cd dist && sha256sum colab-share-* > SHA256SUMS)
 ```
 
+macOS has no `sha256sum`. Use `shasum -a 256` there, here and in step 5.
+
 Run the binary for your own machine with `--version`. It must print `vX.Y.Z`. The macOS binaries are not notarized, so macOS blocks them when they come from a browser download.
 
 ## 4. Publish

@@ -24,6 +24,13 @@ const (
 	// Warn the guest when less than this is left, so they can save their work.
 	noticeBefore = 15 * time.Minute
 
+	// A reading that takes longer counts as failed. Starting a runtime waits for
+	// one, so this must leave time for the start itself.
+	meterTimeout = 20 * time.Second
+
+	// How long a limited share may run a runtime that has never been priced.
+	unpricedLimit = 5 * time.Minute
+
 	// Colab may take this long to include a new runtime in the account's rate.
 	rateDelay = 3 * time.Minute
 
@@ -46,6 +53,10 @@ type spending struct {
 	OthersRunning []string  `json:"others_running,omitempty"`
 	OthersMoved   bool      `json:"others_moved,omitempty"` // who changed last
 	ShareMovedAt  time.Time `json:"share_moved_at,omitzero"`
+
+	// UnpricedSince is when the share gained a runtime, until a reading succeeds.
+	// Before that, a rate of zero means unknown.
+	UnpricedSince time.Time `json:"unpriced_since,omitzero"`
 }
 
 // left returns the units the share may still spend.
@@ -106,11 +117,14 @@ func (m *spending) observe(now time.Time, share, others []string, accountRate, b
 	m.charge(now, rate, balance)
 	m.Rate, m.Others, m.Balance = rate, othersRate, balance
 	m.ShareRunning, m.OthersRunning = share, others
+	m.UnpricedSince = time.Time{}
 }
 
 // readMeter asks Colab what is running and what it costs. The caller holds
 // allocating, so a new runtime can't be mistaken for one of the host's.
 func (s *Server) readMeter(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, meterTimeout)
+	defer cancel()
 	if err := s.resolveStarted(ctx); err != nil {
 		return err
 	}
@@ -167,9 +181,7 @@ func (s *Server) recheck() {
 // enforceOnce returns how long to wait before the next check.
 func (s *Server) enforceOnce(ctx context.Context) time.Duration {
 	if s.hasRuntimes() && s.allocating.TryLock() {
-		readCtx, cancel := context.WithTimeout(ctx, meterInterval)
-		err := s.readMeter(readCtx)
-		cancel()
+		err := s.readMeter(ctx)
 		s.allocating.Unlock()
 		if err != nil {
 			log.Printf("could not read compute-unit usage: %v", err)
@@ -223,7 +235,9 @@ func (s *Server) hasRuntimes() bool {
 func (s *Server) over() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.expired(s.nowFn().UTC()) || s.usedUp()
+	now := s.nowFn().UTC()
+	unpriced := s.Limit > 0 && !s.UnpricedSince.IsZero() && now.Sub(s.UnpricedSince) >= unpricedLimit
+	return s.expired(now) || s.usedUp() || unpriced
 }
 
 // expired and timeLeft need s.mu.
