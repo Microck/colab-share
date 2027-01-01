@@ -28,7 +28,18 @@ use responsibly and at your own discretion. check [Colab's usage rules](https://
 
 ## install
 
-the host needs Docker with BuildKit or Podman. to build the CLI, use Go 1.27.2 or newer.
+the host needs Docker with BuildKit or Podman. guests who open a browser link don't need to install anything.
+
+install from [npm](https://www.npmjs.com/package/colab-share) on macOS or Linux (x64 and arm64) or Windows (x64).
+
+```sh
+npm install -g colab-share
+colab-share --version
+```
+
+to try it without a global install, run `npx colab-share --help`.
+
+if you prefer Go, use Go 1.27.2 or newer.
 
 ```sh
 go install github.com/Microck/colab-share/cmd/colab-share@latest

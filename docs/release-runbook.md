@@ -1,6 +1,6 @@
 # Release runbook
 
-A release is a `vX.Y.Z` tag on `main` and a GitHub release with binaries. The tag also becomes the version for `go install ...@latest`. The Go module proxy keeps every published version, so never move, delete or reuse a tag. Fix a bad release with a new patch version.
+A release is a `vX.Y.Z` tag on `main` with matching GitHub binaries and an npm package at `X.Y.Z`. The tag also becomes the version for `go install ...@latest`. The Go module proxy keeps every published version, so never move, delete or reuse a tag. Fix a bad release with a new patch version.
 
 ## 1. Pick the version
 
@@ -15,6 +15,7 @@ Check that the version is new.
 ```sh
 git ls-remote --tags origin
 gh release list
+npm view colab-share versions --json
 ```
 
 ## 2. Validate
@@ -40,14 +41,12 @@ If `google-colab-cli` was upgraded, check the hook in `Dockerfile.sandbox` again
 ```sh
 make clean
 make cross-build VERSION=vX.Y.Z
-(cd dist && sha256sum colab-share-* > SHA256SUMS)
+(cd dist && shasum -a 256 colab-share-* > SHA256SUMS)
 ```
-
-macOS has no `sha256sum`. Use `shasum -a 256` there, here and in step 5.
 
 Run the binary for your own machine with `--version`. It must print `vX.Y.Z`. The macOS binaries are not notarized, so macOS blocks them when they come from a browser download.
 
-## 4. Publish
+## 4. Publish on GitHub
 
 Write the notes for people who use the tool. Leave out refactoring, tests and other internal changes. Say what a host must do differently, if anything.
 
@@ -57,12 +56,71 @@ git push origin vX.Y.Z
 gh release create vX.Y.Z --verify-tag --latest --title "colab-share vX.Y.Z" --notes-file notes.md dist/*
 ```
 
-## 5. Verify
+## 5. Verify GitHub and Go
 
 ```sh
-gh release download vX.Y.Z --dir check && (cd check && sha256sum -c SHA256SUMS)
+gh release download vX.Y.Z --dir check && (cd check && shasum -a 256 -c SHA256SUMS)
 GOBIN="$PWD/check" go install github.com/Microck/colab-share/cmd/colab-share@vX.Y.Z
 check/colab-share --version
 ```
 
 Check that the tag points at the validated commit. If the module proxy can't find the version yet, wait a few minutes and try again.
+
+## 6. Pack and test npm
+
+Run these commands from the repository root in the same Bash session on Linux or macOS. Replace `vX.Y.Z` with the tag you just verified. Check that `npm whoami` shows the intended publisher and that the registry is `https://registry.npmjs.org/`.
+
+```sh
+npm whoami
+npm config get registry
+```
+
+The launcher and manifest live in the published npm package. Reuse just those two files from the previous release. Review them before packing. Take all five binaries from step 5 and check them against the release checksums.
+
+```sh
+set -e
+tag=vX.Y.Z
+version=${tag#v}
+work=$(mktemp -d)
+previous=$(npm pack colab-share@latest --ignore-scripts --silent --pack-destination "$work")
+tar -xzf "$work/$previous" -C "$work" package/cli.cjs package/package.json
+pkg="$work/package"
+cat "$pkg/cli.cjs" "$pkg/package.json"
+mkdir "$pkg/bin"
+cp check/colab-share-{darwin,linux}-{amd64,arm64} check/colab-share-windows-amd64.exe "$pkg/bin/"
+sums="$PWD/check/SHA256SUMS"
+(cd "$pkg/bin" && shasum -a 256 -c "$sums")
+chmod +x "$pkg/cli.cjs" "$pkg"/bin/*
+sed -e "s|src=\".github/|src=\"https://raw.githubusercontent.com/Microck/colab-share/$tag/.github/|g" \
+    -e "s|](docs/|](https://github.com/Microck/colab-share/blob/$tag/docs/|g" README.md > "$pkg/README.md"
+(cd "$pkg" && npm pkg set version="$version" && npm pack --ignore-scripts --pack-destination "$work" --json > "$work/pack.json")
+archive="$work/colab-share-$version.tgz"
+tar -tzf "$archive"
+npm install -g --prefix "$work/test" --ignore-scripts "$archive"
+"$work/test/bin/colab-share" --version
+"$work/test/bin/colab-share" --help
+npm publish "$archive" --access public --tag latest --dry-run
+```
+
+Stop if the version differs from the tag, help fails, or the archive contains anything besides the five binaries, launcher, manifest and README.
+
+## 7. Publish and verify npm
+
+Publish the exact tarball you tested, then check the public registry.
+
+```sh
+npm publish "$archive" --access public --tag latest
+npm view colab-share@latest version --prefer-online
+```
+
+If npm is still processing the upload, wait and repeat only the version check. Once `latest` matches `$version`, compare the registry integrity with the local tarball and test both install paths with a fresh cache.
+
+```sh
+expected=$(node -p "require(process.argv[1])[0].integrity" "$work/pack.json")
+test "$(npm view colab-share@latest dist.integrity --prefer-online)" = "$expected"
+npm install -g --prefix "$work/public" --cache "$work/cache" colab-share@latest
+"$work/public/bin/colab-share" --version
+npx --yes --cache "$work/cache" colab-share@latest --version
+```
+
+Both commands must print `colab-share vX.Y.Z`.
