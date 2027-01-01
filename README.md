@@ -4,13 +4,23 @@
 
 <h1 align="center">colab-share</h1>
 
-<p align="center">give someone you trust a shell with the Colab CLI already signed in, in their browser or over SSH.</p>
+<p align="center">run the Colab CLI in a sandbox through a browser or over SSH.</p>
 
 ---
 
 `colab-share` runs a small Linux container on your machine. your guest can copy a script over, run it on Colab and pick up the results later. they can open it from a link in their browser or use plain SSH. your Google login never enters the container. a separate broker on the host makes the Colab calls for them.
 
-**only share with people you trust.** your guest can't get a Google token or see the runtimes you started yourself. they can still spend your compute units, up to the limit you set, and reach services on your network. read [how access works](docs/architecture.md) and [Colab's usage rules](https://research.google.com/colaboratory/faq.html) before sharing.
+## a note on Google's terms
+
+strictly speaking, Google's [Colab terms of service](https://colab.research.google.com/pro/terms) prohibit providing direct or indirect access to Colab to third parties.
+
+an SSH connection alone doesn't tell you who's behind the keyboard. the SSH server runs on your own machine. you could just as easily be connecting from your laptop while away from home as letting a friend connect.
+
+whether Google can distinguish between those scenarios is unclear. the broker keeps your Google login on the host, but letting a friend run jobs on your account still falls under that restriction.
+
+use responsibly and at your own discretion. check [Colab's usage rules](https://research.google.com/colaboratory/faq.html#disallowed-activities) before you start.
+
+**only grant access to people you trust.** a guest can reach services on your network. read [how access works](docs/architecture.md) before issuing an invite.
 
 <p align="center">
   <img src=".github/assets/how-it-works.png" alt="The guest connects over SSH to a sandbox on your machine, which has no Google token. A separate broker keeps your login and starts or stops the guest's Colab runtimes. The guest's code goes straight from the sandbox to the runtime.">
